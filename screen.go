@@ -17,6 +17,7 @@ package go5250
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"golang.org/x/text/encoding/charmap"
@@ -110,8 +111,13 @@ type Screen struct {
 	Fields     []Field
 	Indicators []string
 
-	buffer     []rune
-	connection *Connection
+	buffer      []rune
+	attributes  []byte
+	address     int
+	displayed   bool
+	readPending bool
+	invited     bool
+	connection  *Connection
 }
 
 // NewScreen creates an unconnected screen with 27-by-132 dimensions.
@@ -121,8 +127,8 @@ func NewScreen(host string, port int) *Screen {
 	return s
 }
 
-// Connect opens a Telnet connection and attempts to process the first record.
-// Display operations are currently unsupported.
+// Connect opens a plaintext Telnet connection and receives a complete screen.
+// Only the documented sign-in display subset is supported.
 func (s *Screen) Connect() error {
 	if s.connection != nil {
 		return errors.New("5250 screen is already connected")
@@ -133,7 +139,7 @@ func (s *Screen) Connect() error {
 	}
 	s.connection = conn
 	s.reset()
-	if err := s.load(); err != nil {
+	if err := s.Receive(conn); err != nil {
 		_ = conn.Close()
 		s.connection = nil
 		s.reset()
@@ -155,10 +161,11 @@ func (s *Screen) Disconnect() error {
 
 // Read returns the entire screen as rows separated by newlines.
 func (s *Screen) Read() string {
+	text := s.visibleBuffer()
 	var out strings.Builder
 	for row := 0; row < s.Row; row++ {
 		start := row * s.Col
-		out.WriteString(string(s.buffer[start : start+s.Col]))
+		out.WriteString(string(text[start : start+s.Col]))
 		out.WriteByte('\n')
 	}
 	return out.String()
@@ -175,7 +182,7 @@ func (s *Screen) ReadRange(row, col, length int) string {
 	if end < start || end > len(s.buffer) {
 		end = len(s.buffer)
 	}
-	return string(s.buffer[start:end])
+	return string(s.visibleBuffer()[start:end])
 }
 
 // Send reports that AID transmission is not yet implemented.
@@ -199,11 +206,12 @@ func (s *Screen) Write(row, col int, data string) error {
 		return fmt.Errorf("write extends beyond screen buffer")
 	}
 	copy(s.buffer[start:], text)
+	clear(s.attributes[start : start+len(text)])
 	return nil
 }
 
-// Parse5250 validates an unescaped GDS record. Display operations are not yet
-// implemented and return ErrUnsupported5250Operation.
+// Parse5250 applies one unescaped GDS record atomically. It supports the
+// sign-in display subset; other operations return ErrUnsupported5250Operation.
 func (s *Screen) Parse5250(data []byte) error {
 	gds, payload, err := DecodeGDS(data)
 	if err != nil {
@@ -212,7 +220,27 @@ func (s *Screen) Parse5250(data []byte) error {
 	if gds.OpCode == OPNone && gds.Flags == 0 && len(payload) == 0 {
 		return nil
 	}
-	return fmt.Errorf("%w: opcode 0x%02x, flags 0x%04x, payload %d bytes", ErrUnsupported5250Operation, gds.OpCode, gds.Flags, len(payload))
+	if gds.Flags != 0 {
+		return fmt.Errorf("%w: flags 0x%04x", ErrUnsupported5250Operation, gds.Flags)
+	}
+	if gds.OpCode != OPOutput && gds.OpCode != OPPutGet && gds.OpCode != OPInvite {
+		return fmt.Errorf("%w: opcode 0x%02x", ErrUnsupported5250Operation, gds.OpCode)
+	}
+	next := *s
+	next.buffer = append([]rune(nil), s.buffer...)
+	next.attributes = append([]byte(nil), s.attributes...)
+	next.Fields = append([]Field(nil), s.Fields...)
+	next.invited = gds.OpCode != OPOutput
+	parser := displayParser{screen: &next, data: payload}
+	if err := parser.parse(); err != nil {
+		return err
+	}
+	for i := range next.Fields {
+		field := &next.Fields[i]
+		field.Value = next.ReadRange(field.Row, field.Col, field.Length)
+	}
+	*s = next
+	return nil
 }
 
 // EncodeEBCDIC converts UTF-8 text to IBM code page 037.
@@ -224,29 +252,65 @@ func EncodeEBCDIC(data string) ([]byte, error) {
 	return encoded, nil
 }
 
-func (s *Screen) load() error {
-	if s.connection == nil {
+// Receive processes records until a display and a host read invitation have
+// been received. It borrows conn; the caller owns its deadline and cleanup.
+// It never sends user input. Unsupported operations and incomplete reads fail.
+func (s *Screen) Receive(conn *Connection) error {
+	if conn == nil {
 		return errConnectionClosed
 	}
-	data, err := s.connection.ReadRecord()
-	if err != nil {
-		return fmt.Errorf("read 5250 screen: %w", err)
+	s.displayed = false
+	s.readPending = false
+	s.invited = false
+	for {
+		data, err := conn.ReadRecord()
+		if err != nil {
+			return fmt.Errorf("read 5250 screen: %w", err)
+		}
+		if err := s.Parse5250(data); err != nil {
+			return fmt.Errorf("parse 5250 screen: %w", err)
+		}
+		if s.displayed && s.readPending && s.invited {
+			return nil
+		}
 	}
-	if err := s.Parse5250(data); err != nil {
-		return fmt.Errorf("parse 5250 screen: %w", err)
-	}
-	return nil
 }
 
 func (s *Screen) reset() {
 	s.Fields = nil
 	s.Indicators = nil
+	s.address = 0
+	s.displayed = false
+	s.readPending = false
+	s.invited = false
 	s.resetBuffer()
 }
 
 func (s *Screen) resetBuffer() {
 	s.buffer = make([]rune, s.Row*s.Col)
+	s.attributes = make([]byte, len(s.buffer))
 	for i := range s.buffer {
 		s.buffer[i] = ' '
 	}
+}
+
+func (s *Screen) visibleBuffer() []rune {
+	text := append([]rune(nil), s.buffer...)
+	attribute := byte(0x20)
+	// Display attributes apply circularly until the next attribute cell.
+	for _, v := range slices.Backward(s.attributes) {
+		if v != 0 {
+			attribute = v
+			break
+		}
+	}
+	for i := range text {
+		if s.attributes[i] != 0 {
+			attribute = s.attributes[i]
+			text[i] = ' '
+		} else if attribute&7 == 7 {
+			text[i] = ' '
+		}
+	}
+	return text
 }
