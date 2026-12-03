@@ -384,6 +384,150 @@ func TestSetFieldOnlyUpdatesParsedInputFields(t *testing.T) {
 	}
 }
 
+func TestAIDKeyCodesAndValidation(t *testing.T) {
+	keys := []struct {
+		key  byte
+		want byte
+	}{
+		{AIDClear, 0xBD}, {AIDEnter, 0xF1}, {AIDHelp, 0xF3},
+		{AIDRollUp, 0xF4}, {AIDRollDown, 0xF5},
+		{AIDRollLeft, 0xD9}, {AIDRollRight, 0xDA}, {AIDPrint, 0xF6},
+		{AIDF1, 0x31}, {AIDF2, 0x32}, {AIDF3, 0x33}, {AIDF4, 0x34},
+		{AIDF5, 0x35}, {AIDF6, 0x36}, {AIDF7, 0x37}, {AIDF8, 0x38},
+		{AIDF9, 0x39}, {AIDF10, 0x3A}, {AIDF11, 0x3B}, {AIDF12, 0x3C},
+		{AIDF13, 0xB1}, {AIDF14, 0xB2}, {AIDF15, 0xB3}, {AIDF16, 0xB4},
+		{AIDF17, 0xB5}, {AIDF18, 0xB6}, {AIDF19, 0xB7}, {AIDF20, 0xB8},
+		{AIDF21, 0xB9}, {AIDF22, 0xBA}, {AIDF23, 0xBB}, {AIDF24, 0xBC},
+	}
+	var valid [256]bool
+	for _, key := range keys {
+		if key.key != key.want {
+			t.Errorf("AID code = 0x%02x, want 0x%02x", key.key, key.want)
+		}
+		valid[key.want] = true
+	}
+	for i, want := range valid {
+		if got := validAIDKey(byte(i)); got != want {
+			t.Errorf("validAIDKey(0x%02x) = %t, want %t", i, got, want)
+		}
+	}
+	if err := NewScreen().Send(0); err == nil || !strings.Contains(err.Error(), "unknown 5250 AID key") {
+		t.Errorf("Send with invalid AID = %v, want unknown AID error", err)
+	}
+}
+
+func TestAIDFunctionKeyMasks(t *testing.T) {
+	keys := []byte{
+		AIDF1, AIDF2, AIDF3, AIDF4, AIDF5, AIDF6, AIDF7, AIDF8,
+		AIDF9, AIDF10, AIDF11, AIDF12, AIDF13, AIDF14, AIDF15, AIDF16,
+		AIDF17, AIDF18, AIDF19, AIDF20, AIDF21, AIDF22, AIDF23, AIDF24,
+	}
+	for slot, key := range keys {
+		header := make([]byte, 7)
+		header[6-slot/8] = 1 << (slot % 8)
+		if aidSendsFieldData(key, header) {
+			t.Errorf("AID 0x%02x sent field data despite its mask", key)
+		}
+		for otherSlot, otherKey := range keys {
+			if otherSlot != slot && !aidSendsFieldData(otherKey, header) {
+				t.Errorf("mask for AID 0x%02x suppressed AID 0x%02x", key, otherKey)
+			}
+		}
+		if !aidSendsFieldData(key, header[:6]) {
+			t.Errorf("AID 0x%02x was suppressed with a short header", key)
+		}
+		if !aidSendsFieldData(AIDEnter, header) {
+			t.Error("function-key mask suppressed Enter")
+		}
+	}
+}
+
+func TestSendAtRejectsOutOfRangeCoordinates(t *testing.T) {
+	screen := NewScreen()
+	screen.cursor = 7
+	for _, tt := range []struct{ row, col int }{
+		{0, 1}, {1, 0}, {1, screen.Col + 1}, {screen.Row + 1, 1}, {2, 1 - screen.Col},
+	} {
+		if err := screen.SendAt(tt.row, tt.col, AIDEnter); err == nil || !strings.Contains(err.Error(), "cursor position out of range") {
+			t.Errorf("SendAt(%d, %d) = %v, want out-of-range error", tt.row, tt.col, err)
+		}
+		if screen.cursor != 7 {
+			t.Fatalf("invalid position changed cursor to %d", screen.cursor)
+		}
+	}
+}
+
+func TestReadMDTAddressesFirstDataPosition(t *testing.T) {
+	tests := []struct {
+		name                       string
+		attributeRow, attributeCol byte
+		dataRow, dataCol           byte
+	}{
+		{"first row", 1, 1, 1, 2},
+		{"last column", 1, 79, 1, 80},
+		{"next row", 1, 80, 2, 1},
+		{"last screen position", 24, 79, 24, 80},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wire := screenWire(t, screenRecord(t, OPNone, nil))
+			conn := NewConnection(wire)
+			if _, err := conn.ReadRecord(); err != nil {
+				t.Fatal(err)
+			}
+			screen := NewScreen()
+			if err := screen.start(conn); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = screen.Disconnect() })
+
+			payload := []byte{
+				CmdESC, CmdClearUnit,
+				CmdESC, CmdWriteDisplay, 0, 0,
+				OCInsertCursor, 3, 7,
+				OCSetBufferAddress, tt.attributeRow, tt.attributeCol,
+				OCStartField, 0x40, 0, 0x20, 0, 1,
+				CmdESC, CmdReadMDT, 0, 0,
+			}
+			if err := screen.Parse5250(screenRecord(t, OPPutGet, payload)); err != nil {
+				t.Fatal(err)
+			}
+			fields := screen.InputFields()
+			if len(fields) != 1 || fields[0].Row != int(tt.dataRow) || fields[0].Col != int(tt.dataCol) {
+				t.Fatalf("input fields = %+v, want first data position (%d, %d)", fields, tt.dataRow, tt.dataCol)
+			}
+			if err := screen.SetField(int(tt.dataRow), int(tt.dataCol), "A"); err != nil {
+				t.Fatal(err)
+			}
+			if got := screen.ReadRange(int(tt.dataRow), int(tt.dataCol), 1); got != "A" {
+				t.Fatalf("field data = %q, want A", got)
+			}
+			if err := screen.Parse5250(screenRecord(t, OPInvite, nil)); err != nil {
+				t.Fatal(err)
+			}
+			cursorRow, cursorCol := byte(3), byte(7)
+			if tt.name == "next row" {
+				cursorRow, cursorCol = 2, 1
+				if err := screen.SendAt(int(cursorRow), int(cursorCol), AIDEnter); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := screen.Send(AIDEnter); err != nil {
+					t.Fatal(err)
+				}
+			}
+			record, err := EncodeGDS(0, OPPutGet, []byte{cursorRow, cursorCol, AIDEnter, OCSetBufferAddress, tt.dataRow, tt.dataCol, 0xC1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := append(append([]byte(nil), negotiationResponse...), screenRecordWire(t, record)...)
+			if !bytes.Equal(wire.output.Bytes(), want) {
+				t.Fatalf("outgoing bytes = %x, want %x", wire.output.Bytes(), want)
+			}
+		})
+	}
+}
+
 func TestSendRequiresInvitationAndEncodesModifiedFields(t *testing.T) {
 	wire := screenWire(t, screenRecord(t, OPNone, nil))
 	conn := NewConnection(wire)
@@ -400,7 +544,7 @@ func TestSendRequiresInvitationAndEncodesModifiedFields(t *testing.T) {
 	if screen.IsReady() {
 		t.Fatal("an invite without a host read command marked the session ready")
 	}
-	if err := screen.Send(AIDKeys["ENTER"]); !errors.Is(err, ErrHostNotInvited) {
+	if err := screen.Send(AIDEnter); !errors.Is(err, ErrHostNotInvited) {
 		t.Fatalf("Send before host invitation = %v, want ErrHostNotInvited", err)
 	}
 	if err := screen.Parse5250(inputScreenRecord(t, OPPutGet, CmdReadMDT)); err != nil {
@@ -421,14 +565,14 @@ func TestSendRequiresInvitationAndEncodesModifiedFields(t *testing.T) {
 	if err := screen.Parse5250(screenRecord(t, OPInvite, nil)); err != nil {
 		t.Fatal(err)
 	}
-	if err := screen.Send(AIDKeys["ENTER"]); err != nil {
+	if err := screen.Send(AIDEnter); err != nil {
 		t.Fatal(err)
 	}
 	if screen.IsReady() {
 		t.Fatal("successful Send did not consume the host invitation")
 	}
 
-	payload := []byte{1, 2, AIDKeys["ENTER"], OCSetBufferAddress, 1, 1, 0xC1, 0x40, 0x40, 0x40}
+	payload := []byte{1, 2, AIDEnter, OCSetBufferAddress, 1, 1, 0xC1, 0x40, 0x40, 0x40}
 	record, err := EncodeGDS(0, OPPutGet, payload)
 	if err != nil {
 		t.Fatal(err)
@@ -477,11 +621,11 @@ func TestSendReadInputIncludesEveryInputFieldWithoutSBA(t *testing.T) {
 	fields := screen.InputFields()
 	fields[0].Row = 2
 	fields = append(fields, Field{Row: 3, Col: 1, Length: 1})
-	if err := screen.Send(AIDKeys["ENTER"]); err != nil {
+	if err := screen.Send(AIDEnter); err != nil {
 		t.Fatal(err)
 	}
 
-	record, err := EncodeGDS(0, OPPutGet, []byte{1, 2, AIDKeys["ENTER"], 0xE7, 0x40, 0xC2, 0x40})
+	record, err := EncodeGDS(0, OPPutGet, []byte{1, 2, AIDEnter, 0xE7, 0x40, 0xC2, 0x40})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,11 +665,11 @@ func TestSendHonorsFunctionKeyFieldDataMask(t *testing.T) {
 	if err := screen.SetField(1, 2, "X"); err != nil {
 		t.Fatal(err)
 	}
-	if err := screen.Send(AIDKeys["F1"]); err != nil {
+	if err := screen.Send(AIDF1); err != nil {
 		t.Fatal(err)
 	}
 
-	record, err := EncodeGDS(0, OPPutGet, []byte{1, 2, AIDKeys["F1"]})
+	record, err := EncodeGDS(0, OPPutGet, []byte{1, 2, AIDF1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -565,7 +709,7 @@ func TestRunTracksCancelInviteAndReinvitation(t *testing.T) {
 	if screen.IsReady() {
 		t.Fatal("Cancel Invite did not revoke readiness")
 	}
-	if err := screen.Send(AIDKeys["ENTER"]); !errors.Is(err, ErrHostNotInvited) {
+	if err := screen.Send(AIDEnter); !errors.Is(err, ErrHostNotInvited) {
 		t.Fatalf("Send after Cancel Invite = %v, want ErrHostNotInvited", err)
 	}
 

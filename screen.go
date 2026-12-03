@@ -25,41 +25,41 @@ import (
 	"golang.org/x/text/encoding/charmap"
 )
 
-// AIDKeys maps 5250 AID key names to their protocol codes.
-var AIDKeys = map[string]byte{
-	"CLEAR":      0xBD,
-	"ENTER":      0xF1,
-	"HELP":       0xF3,
-	"ROLL_UP":    0xF4,
-	"ROLL_DOWN":  0xF5,
-	"ROLL_LEFT":  0xD9,
-	"ROLL_RIGHT": 0xDA,
-	"PRINT":      0xF6,
-	"F1":         0x31,
-	"F2":         0x32,
-	"F3":         0x33,
-	"F4":         0x34,
-	"F5":         0x35,
-	"F6":         0x36,
-	"F7":         0x37,
-	"F8":         0x38,
-	"F9":         0x39,
-	"F10":        0x3A,
-	"F11":        0x3B,
-	"F12":        0x3C,
-	"F13":        0xB1,
-	"F14":        0xB2,
-	"F15":        0xB3,
-	"F16":        0xB4,
-	"F17":        0xB5,
-	"F18":        0xB6,
-	"F19":        0xB7,
-	"F20":        0xB8,
-	"F21":        0xB9,
-	"F22":        0xBA,
-	"F23":        0xBB,
-	"F24":        0xBC,
-}
+// 5250 attention identifier (AID) key codes.
+const (
+	AIDClear     byte = 0xBD
+	AIDEnter     byte = 0xF1
+	AIDHelp      byte = 0xF3
+	AIDRollUp    byte = 0xF4
+	AIDRollDown  byte = 0xF5
+	AIDRollLeft  byte = 0xD9
+	AIDRollRight byte = 0xDA
+	AIDPrint     byte = 0xF6
+	AIDF1        byte = 0x31
+	AIDF2        byte = 0x32
+	AIDF3        byte = 0x33
+	AIDF4        byte = 0x34
+	AIDF5        byte = 0x35
+	AIDF6        byte = 0x36
+	AIDF7        byte = 0x37
+	AIDF8        byte = 0x38
+	AIDF9        byte = 0x39
+	AIDF10       byte = 0x3A
+	AIDF11       byte = 0x3B
+	AIDF12       byte = 0x3C
+	AIDF13       byte = 0xB1
+	AIDF14       byte = 0xB2
+	AIDF15       byte = 0xB3
+	AIDF16       byte = 0xB4
+	AIDF17       byte = 0xB5
+	AIDF18       byte = 0xB6
+	AIDF19       byte = 0xB7
+	AIDF20       byte = 0xB8
+	AIDF21       byte = 0xB9
+	AIDF22       byte = 0xBA
+	AIDF23       byte = 0xBB
+	AIDF24       byte = 0xBC
+)
 
 const (
 	OPNone          = 0x00
@@ -388,20 +388,32 @@ func (s *Screen) ReadRange(row, col, length int) string {
 	return string(s.visibleBuffer()[start:end])
 }
 
-// Send transmits the AID key and input-field data for the current host read
+func (s *Screen) Send(aidKey byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.sendLocked(aidKey)
+}
+
+func (s *Screen) SendAt(row, col int, aidKey byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if row < 1 || row > s.Row || col < 1 || col > s.Col {
+		return fmt.Errorf("cursor position out of range: row %d, column %d", row, col)
+	}
+	s.cursor = (row-1)*s.Col + col - 1
+	return s.sendLocked(aidKey)
+}
+
+// sendLocked transmits the AID key and input-field data for the current host read
 // invitation. Only input fields parsed from the current display are sent.
 // The cursor address comes from the screen's Insert/Move Cursor order, or
-// defaults to row 1, column 1. Function-key data masks in Start of Header are
-// honored for F1 through F24.
-func (s *Screen) Send(aidKey byte) error {
-	known := false
-	for _, key := range AIDKeys {
-		if key == aidKey {
-			known = true
-			break
-		}
-	}
-	if !known {
+// from the screen cursor position. Function-key data masks in Start of Header are
+// honored for F1 through F24.  It requires that the cursor position be correctly set before sending
+// and that the screen has been locked.
+func (s *Screen) sendLocked(aidKey byte) error {
+	if !validAIDKey(aidKey) {
 		return fmt.Errorf("unknown 5250 AID key 0x%02x", aidKey)
 	}
 
@@ -482,6 +494,21 @@ func (s *Screen) Send(aidKey byte) error {
 	return nil
 }
 
+func validAIDKey(aidKey byte) bool {
+	switch {
+	case aidKey >= AIDF1 && aidKey <= AIDF12,
+		aidKey >= AIDF13 && aidKey <= AIDF24:
+		return true
+	}
+	switch aidKey {
+	case AIDClear, AIDEnter, AIDHelp, AIDRollUp, AIDRollDown,
+		AIDRollLeft, AIDRollRight, AIDPrint:
+		return true
+	default:
+		return false
+	}
+}
+
 // aidSendsFieldData determines if the given AID key sends field data based on the header.
 func aidSendsFieldData(aidKey byte, header []byte) bool {
 	if len(header) < 7 {
@@ -489,12 +516,12 @@ func aidSendsFieldData(aidKey byte, header []byte) bool {
 	}
 	var slot int
 	switch {
-	case aidKey >= 0x31 && aidKey <= 0x3c:
+	case aidKey >= AIDF1 && aidKey <= AIDF12:
 		// F1-F12
-		slot = int(aidKey - 0x31)
-	case aidKey >= 0xb1 && aidKey <= 0xbc:
+		slot = int(aidKey - AIDF1)
+	case aidKey >= AIDF13 && aidKey <= AIDF24:
 		// F13-F24
-		slot = 12 + int(aidKey-0xb1)
+		slot = 12 + int(aidKey-AIDF13)
 	default:
 		// Other AID keys are assumed to send field data
 		return true
