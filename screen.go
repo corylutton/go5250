@@ -776,19 +776,23 @@ func (s *Screen) resetBuffer() {
 
 func (s *Screen) visibleBuffer() []rune {
 	text := append([]rune(nil), s.buffer...)
-	attribute := byte(0x20)
+	attribute := AttributeGreen
 	// Display attributes apply circularly until the next attribute cell.
+	// This wraps around the buffer, so find the last attribute to override the initial default
 	for _, v := range slices.Backward(s.attributes) {
 		if v != 0 {
-			attribute = v
+			attribute = DisplayAttribute(v)
 			break
 		}
 	}
+
+	// Apply the display attributes to the text buffer, replacing attributes with spaces
+	// and addressing non-display characters with spaces.
 	for i := range text {
 		if s.attributes[i] != 0 {
-			attribute = s.attributes[i]
+			attribute = DisplayAttribute(s.attributes[i])
 			text[i] = ' '
-		} else if attribute&7 == 7 {
+		} else if attribute.IsNondisplay() {
 			text[i] = ' '
 		}
 	}
