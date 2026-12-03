@@ -21,7 +21,7 @@ import (
 	"os"
 	"strconv"
 
-	"go5250"
+	"github.com/corylutton/go5250"
 )
 
 func main() {
