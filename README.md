@@ -159,8 +159,10 @@ never returned as successes. One goroutine may read at a time; writes and
 
 ## Limitations
 
-- The client responds to server-initiated Binary, EOR and Terminal-Type
-  negotiations for an IBM-3477-FC. It does not negotiate NEW-ENVIRON.
+- The client responds to server-initiated Binary, EOR, Terminal-Type and
+  NEW-ENVIRON negotiations for an IBM-3477-FC. `NewConnectionWithConfig`
+  controls the terminal type and standard/user environment variables. IBM
+  `IBMRSEED` request data is echoed as required by the enhanced handshake.
 - `Screen.Parse5250` and `Screen.Send` support only the subset above. Query replies,
   alternate screen sizes, extended fields/orders, byte-transparent field input,
   field-mutating controls,

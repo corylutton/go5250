@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -86,6 +87,113 @@ func TestRecordFramingAndNegotiation(t *testing.T) {
 	want = append(want, TNIAC, TNDONT, TNTerminalType, 0x11, TNIAC, TNIAC, 0x22, TNIAC, TNEORCmd)
 	if !bytes.Equal(wire.output.Bytes(), want) {
 		t.Fatalf("output = %x, want %x", wire.output.Bytes(), want)
+	}
+}
+
+func TestNewEnvironIBMHandshake(t *testing.T) {
+	seed := []byte{0x97, 0xd5, 0xaf, 0x61, 0x7d, 0x39, 0x0e, 0x53}
+	request := []byte{TNIAC, TNSB, TNNewEnv, TNNewEnvSend, TNNewEnvUserVar}
+	request = append(request, "IBMRSEED"...)
+	request = append(request, seed...)
+	request = append(request, TNNewEnvVar, TNNewEnvUserVar, TNIAC, TNSE)
+
+	stream := []byte{TNIAC, TNDO, TNNewEnv, TNIAC, TNDO, TNTerminalType}
+	stream = append(stream, request...)
+	stream = append(stream,
+		TNIAC, TNSB, TNTerminalType, TNTerminalTypeSend, TNIAC, TNSE,
+		TNIAC, TNDO, TNEOR,
+		TNIAC, TNWILL, TNEOR,
+		TNIAC, TNDO, TNBinary,
+		TNIAC, TNWILL, TNBinary,
+		0x01, TNIAC, TNEORCmd,
+	)
+	wire := &fixtureConn{input: bytes.NewReader(stream)}
+	record, err := NewConnection(wire).ReadRecord()
+	if err != nil || !bytes.Equal(record, []byte{1}) {
+		t.Fatalf("ReadRecord() = %x, %v", record, err)
+	}
+
+	want := []byte{TNIAC, TNWILL, TNNewEnv, TNIAC, TNWILL, TNTerminalType}
+	want = append(want, TNIAC, TNSB, TNNewEnv, TNNewEnvIS, TNNewEnvUserVar)
+	want = append(want, "IBMRSEED"...)
+	want = append(want, seed...)
+	want = append(want,
+		TNNewEnvVar,
+		TNNewEnvUserVar, 'D', 'E', 'V', 'N', 'A', 'M', 'E', TNNewEnvValue,
+		TNNewEnvUserVar, 'K', 'B', 'D', 'T', 'Y', 'P', 'E', TNNewEnvValue, 'U', 'S', 'B',
+		TNNewEnvUserVar, 'C', 'O', 'D', 'E', 'P', 'A', 'G', 'E', TNNewEnvValue, '3', '7',
+		TNNewEnvUserVar, 'C', 'H', 'A', 'R', 'S', 'E', 'T', TNNewEnvValue, '6', '9', '7',
+		TNNewEnvUserVar, 'I', 'B', 'M', 'S', 'E', 'N', 'D', 'C', 'O', 'N', 'F', 'R', 'E', 'C', TNNewEnvValue, 'Y', 'E', 'S',
+		TNIAC, TNSE,
+	)
+	want = append(want, TNIAC, TNSB, TNTerminalType, TNTerminalTypeIS)
+	want = append(want, terminalType...)
+	want = append(want, TNIAC, TNSE,
+		TNIAC, TNWILL, TNEOR, TNIAC, TNDO, TNEOR,
+		TNIAC, TNWILL, TNBinary, TNIAC, TNDO, TNBinary,
+	)
+	if !bytes.Equal(wire.output.Bytes(), want) {
+		t.Fatalf("output = %x, want %x", wire.output.Bytes(), want)
+	}
+}
+
+func TestNewEnvironSpecificAndEscapedValues(t *testing.T) {
+	stream := []byte{
+		TNIAC, TNDO, TNNewEnv,
+		TNIAC, TNSB, TNNewEnv, TNNewEnvSend,
+		TNNewEnvVar, 'U', 'S', 'E', 'R',
+		TNNewEnvUserVar, 'D', 'E', 'V',
+		TNIAC, TNSE,
+		0x01, TNIAC, TNEORCmd,
+	}
+	wire := &fixtureConn{input: bytes.NewReader(stream)}
+	config := DefaultConnectionConfig()
+	config.Variables = []EnvironmentVariable{{Name: "USER", Value: "A\x01B\xff"}}
+	config.UserVariables = []EnvironmentVariable{
+		{Name: "DEV", Value: "\x00\x02\x03"},
+		{Name: "IGNORED", Value: "not sent"},
+	}
+	conn := NewConnectionWithConfig(wire, config)
+	_, err := conn.ReadRecord()
+	if err == nil || !strings.Contains(err.Error(), "EOR before 5250 negotiation") {
+		t.Fatalf("ReadRecord() = %v, want incomplete negotiation error", err)
+	}
+	want := []byte{
+		TNIAC, TNWILL, TNNewEnv,
+		TNIAC, TNSB, TNNewEnv, TNNewEnvIS,
+		TNNewEnvVar, 'U', 'S', 'E', 'R', TNNewEnvValue, 'A',
+		TNNewEnvEsc, 1, 'B', TNIAC, TNIAC,
+		TNNewEnvUserVar, 'D', 'E', 'V', TNNewEnvValue,
+		TNNewEnvEsc, 0, TNNewEnvEsc, 2, TNNewEnvEsc, 3,
+		TNIAC, TNSE,
+	}
+	if !bytes.Equal(wire.output.Bytes(), want) {
+		t.Fatalf("output = %x, want %x", wire.output.Bytes(), want)
+	}
+}
+
+func TestNewEnvironRejectsMalformedRequest(t *testing.T) {
+	tests := []struct {
+		name string
+		sub  []byte
+	}{
+		{"missing send command", nil},
+		{"wrong command", []byte{TNNewEnvIS}},
+		{"invalid selector", []byte{TNNewEnvSend, 0x04}},
+		{"truncated escape", []byte{TNNewEnvSend, TNNewEnvVar, 'U', TNNewEnvEsc}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := NewConnection(&fixtureConn{})
+			conn.local[TNNewEnv] = true
+			if got := conn.processSubnegotiation(TNNewEnv, tt.sub); got == nil {
+				t.Fatal("malformed NEW-ENVIRON request unexpectedly accepted")
+			}
+		})
+	}
+	conn := NewConnection(&fixtureConn{})
+	if err := conn.processSubnegotiation(TNNewEnv, []byte{TNNewEnvSend, TNNewEnvVar}); err == nil {
+		t.Fatal("unnegotiated NEW-ENVIRON request unexpectedly accepted")
 	}
 }
 
@@ -205,7 +313,7 @@ func TestNegotiationDisableAndReject(t *testing.T) {
 	}
 	want := append([]byte{}, negotiationResponse...)
 	want = append(want, TNIAC, TNWONT, TNBinary, TNIAC, TNDONT, TNEOR,
-		TNIAC, TNWONT, TNNewEnv, TNIAC, TNDONT, TNNewEnv)
+		TNIAC, TNWILL, TNNewEnv, TNIAC, TNDONT, TNNewEnv)
 	if !bytes.Equal(wire.output.Bytes(), want) {
 		t.Fatalf("output = %x, want %x", wire.output.Bytes(), want)
 	}

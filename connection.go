@@ -22,6 +22,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -83,6 +84,35 @@ const (
 
 const terminalType = "IBM-3477-FC"
 
+// EnvironmentVariable is a Telnet NEW-ENVIRON variable and value.
+type EnvironmentVariable struct {
+	Name  string
+	Value string
+}
+
+// ConnectionConfig describes the terminal advertised during Telnet
+// negotiation.
+type ConnectionConfig struct {
+	TerminalType  string
+	Variables     []EnvironmentVariable
+	UserVariables []EnvironmentVariable
+}
+
+// DefaultConnectionConfig returns the terminal settings used for an IBM i
+// 5250 display session.
+func DefaultConnectionConfig() ConnectionConfig {
+	return ConnectionConfig{
+		TerminalType: terminalType,
+		UserVariables: []EnvironmentVariable{
+			{Name: "DEVNAME"},
+			{Name: "KBDTYPE", Value: "USB"},
+			{Name: "CODEPAGE", Value: "37"},
+			{Name: "CHARSET", Value: "697"},
+			{Name: "IBMSENDCONFREC", Value: "YES"},
+		},
+	}
+}
+
 var errConnectionClosed = errors.New("5250 connection is closed")
 
 const maxRecordSize = 65535
@@ -92,17 +122,19 @@ const maxSubnegotiationSize = 4096
 // One goroutine may call ReadRecord at a time. Writes and Close may run
 // concurrently with a read. A read error closes the connection.
 type Connection struct {
-	conn         net.Conn
-	reader       *bufio.Reader
-	readMu       sync.Mutex
-	writeMu      sync.Mutex
-	stateMu      sync.Mutex
-	local        [256]bool
-	remote       [256]bool
-	terminalSent bool
-	closeOnce    sync.Once
-	closeErr     error
-	closed       atomic.Bool
+	conn            net.Conn
+	reader          *bufio.Reader
+	readMu          sync.Mutex
+	writeMu         sync.Mutex
+	stateMu         sync.Mutex
+	local           [256]bool
+	remote          [256]bool
+	terminalSent    bool
+	environmentSent bool
+	config          ConnectionConfig
+	closeOnce       sync.Once
+	closeErr        error
+	closed          atomic.Bool
 }
 
 // Dial connects to a Telnet server using the default connection timeout.
@@ -112,8 +144,21 @@ func Dial(host string, port int) (*Connection, error) {
 	return DialContext(ctx, host, port)
 }
 
+// DialWithConfig connects to a Telnet server using custom terminal settings.
+func DialWithConfig(host string, port int, config ConnectionConfig) (*Connection, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), TIMEOUT)
+	defer cancel()
+	return DialContextWithConfig(ctx, host, port, config)
+}
+
 // DialContext connects to a Telnet server using ctx for connection setup.
 func DialContext(ctx context.Context, host string, port int) (*Connection, error) {
+	return DialContextWithConfig(ctx, host, port, DefaultConnectionConfig())
+}
+
+// DialContextWithConfig connects to a Telnet server using ctx and custom
+// terminal settings.
+func DialContextWithConfig(ctx context.Context, host string, port int, config ConnectionConfig) (*Connection, error) {
 	if port < 1 || port > 65535 {
 		return nil, fmt.Errorf("invalid port %d", port)
 	}
@@ -121,13 +166,19 @@ func DialContext(ctx context.Context, host string, port int) (*Connection, error
 	if err != nil {
 		return nil, fmt.Errorf("connect to %s:%d: %w", host, port, err)
 	}
-	return NewConnection(conn), nil
+	return NewConnectionWithConfig(conn, config), nil
 }
 
 // NewConnection wraps conn. The Connection owns conn and closes it on read
 // failure or Close. Callers may set deadlines on conn before or during a read.
 func NewConnection(conn net.Conn) *Connection {
-	return &Connection{conn: conn, reader: bufio.NewReader(conn)}
+	return NewConnectionWithConfig(conn, DefaultConnectionConfig())
+}
+
+// NewConnectionWithConfig wraps conn with custom Telnet terminal settings.
+func NewConnectionWithConfig(conn net.Conn, config ConnectionConfig) *Connection {
+	config = normalizeConnectionConfig(config)
+	return &Connection{conn: conn, reader: bufio.NewReader(conn), config: config}
 }
 
 // Close closes the Telnet connection.
@@ -296,7 +347,7 @@ func (c *Connection) processTelnetOption(cmd, opt byte) error {
 	var response byte
 	switch cmd {
 	case TNDO:
-		if opt != TNBinary && opt != TNEOR && opt != TNTerminalType {
+		if opt != TNBinary && opt != TNEOR && opt != TNTerminalType && opt != TNNewEnv {
 			response = TNWONT
 		} else if !c.local[opt] {
 			c.local[opt] = true
@@ -312,8 +363,11 @@ func (c *Connection) processTelnetOption(cmd, opt byte) error {
 	case TNDONT:
 		if c.local[opt] {
 			c.local[opt] = false
-			if opt == TNTerminalType {
+			switch opt {
+			case TNTerminalType:
 				c.terminalSent = false
+			case TNNewEnv:
+				c.environmentSent = false
 			}
 			response = TNWONT
 		}
@@ -333,26 +387,39 @@ func (c *Connection) processTelnetOption(cmd, opt byte) error {
 }
 
 func (c *Connection) processSubnegotiation(option byte, sub []byte) error {
-	if option != TNTerminalType {
-		return fmt.Errorf("unsupported Telnet subnegotiation option 0x%02x", option)
-	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	c.stateMu.Lock()
-	enabled := c.local[TNTerminalType]
+	enabled := c.local[option]
 	c.stateMu.Unlock()
-	if !enabled || len(sub) != 1 || sub[0] != TNTerminalTypeSend {
-		return errors.New("invalid or unnegotiated Telnet terminal-type request")
+	switch option {
+	case TNTerminalType:
+		if !enabled || len(sub) != 1 || sub[0] != TNTerminalTypeSend {
+			return errors.New("invalid or unnegotiated Telnet terminal-type request")
+		}
+		response := append([]byte{TNTerminalTypeIS}, c.config.TerminalType...)
+		if err := writeAll(c.conn, escapeSubnegotiation(TNTerminalType, response)); err != nil {
+			return fmt.Errorf("respond to terminal-type negotiation: %w", err)
+		}
+		c.stateMu.Lock()
+		c.terminalSent = true
+		c.stateMu.Unlock()
+		return nil
+	case TNNewEnv:
+		response, err := c.newEnvironResponse(enabled, sub)
+		if err != nil {
+			return err
+		}
+		if err := writeAll(c.conn, escapeSubnegotiation(TNNewEnv, response)); err != nil {
+			return fmt.Errorf("respond to NEW-ENVIRON negotiation: %w", err)
+		}
+		c.stateMu.Lock()
+		c.environmentSent = true
+		c.stateMu.Unlock()
+		return nil
+	default:
+		return fmt.Errorf("unsupported Telnet subnegotiation option 0x%02x", option)
 	}
-	response := append([]byte{TNIAC, TNSB, TNTerminalType, TNTerminalTypeIS}, terminalType...)
-	response = append(response, TNIAC, TNSE)
-	if err := writeAll(c.conn, response); err != nil {
-		return fmt.Errorf("respond to terminal-type negotiation: %w", err)
-	}
-	c.stateMu.Lock()
-	c.terminalSent = true
-	c.stateMu.Unlock()
-	return nil
 }
 
 func (c *Connection) ready() bool {
@@ -360,7 +427,159 @@ func (c *Connection) ready() bool {
 	defer c.stateMu.Unlock()
 	return c.local[TNBinary] && c.remote[TNBinary] &&
 		c.local[TNEOR] && c.remote[TNEOR] &&
-		c.local[TNTerminalType] && c.terminalSent
+		c.local[TNTerminalType] && c.terminalSent &&
+		(!c.local[TNNewEnv] || c.environmentSent)
+}
+
+func normalizeConnectionConfig(config ConnectionConfig) ConnectionConfig {
+	config.TerminalType = strings.TrimSpace(config.TerminalType)
+	if config.TerminalType == "" {
+		config.TerminalType = terminalType
+	}
+	config.Variables = append([]EnvironmentVariable(nil), config.Variables...)
+	config.UserVariables = append([]EnvironmentVariable(nil), config.UserVariables...)
+	return config
+}
+
+type environmentRequest struct {
+	allVariables     bool
+	allUserVariables bool
+	variables        map[string]struct{}
+	userVariables    map[string]struct{}
+	prefix           []byte
+}
+
+func (c *Connection) newEnvironResponse(enabled bool, sub []byte) ([]byte, error) {
+	if !enabled {
+		return nil, errors.New("invalid or unnegotiated Telnet NEW-ENVIRON request")
+	}
+	request, err := parseEnvironmentRequest(sub)
+	if err != nil {
+		return nil, err
+	}
+	response := []byte{TNNewEnvIS}
+	response = append(response, request.prefix...)
+	if err := appendRequestedEnvironment(&response, TNNewEnvVar, c.config.Variables,
+		request.allVariables, request.variables); err != nil {
+		return nil, err
+	}
+	if err := appendRequestedEnvironment(&response, TNNewEnvUserVar, c.config.UserVariables,
+		request.allUserVariables, request.userVariables); err != nil {
+		return nil, err
+	}
+	return response, nil
+}
+
+func parseEnvironmentRequest(sub []byte) (environmentRequest, error) {
+	if len(sub) == 0 || sub[0] != TNNewEnvSend {
+		return environmentRequest{}, errors.New("invalid Telnet NEW-ENVIRON request")
+	}
+	request := environmentRequest{
+		variables:     make(map[string]struct{}),
+		userVariables: make(map[string]struct{}),
+	}
+	remaining := sub[1:]
+	const seedName = "IBMRSEED"
+	const seedLength = 8
+	seedEnd := 1 + len(seedName) + seedLength
+	if len(remaining) > seedEnd &&
+		remaining[0] == TNNewEnvUserVar &&
+		string(remaining[1:1+len(seedName)]) == seedName &&
+		remaining[seedEnd] == TNNewEnvVar {
+		// IBM sends an opaque seed as part of the requested user-variable
+		// name. The seed and following VAR marker must be echoed before the
+		// normal NEW-ENVIRON values.
+		request.prefix = append([]byte(nil), remaining[:seedEnd+1]...)
+		remaining = remaining[seedEnd+1:]
+	}
+
+	for offset := 0; offset < len(remaining); {
+		kind := remaining[offset]
+		offset++
+		if kind != TNNewEnvVar && kind != TNNewEnvUserVar {
+			return environmentRequest{}, fmt.Errorf("invalid Telnet NEW-ENVIRON selector 0x%02x", kind)
+		}
+		start := offset
+		for offset < len(remaining) && remaining[offset] != TNNewEnvVar &&
+			remaining[offset] != TNNewEnvUserVar {
+			if remaining[offset] == TNNewEnvEsc {
+				if offset+1 >= len(remaining) {
+					return environmentRequest{}, errors.New("truncated Telnet NEW-ENVIRON escape")
+				}
+				offset += 2
+				continue
+			}
+			offset++
+		}
+		name, err := decodeNewEnviron(remaining[start:offset])
+		if err != nil {
+			return environmentRequest{}, err
+		}
+		switch {
+		case kind == TNNewEnvVar && len(name) == 0:
+			request.allVariables = true
+		case kind == TNNewEnvUserVar && len(name) == 0:
+			request.allUserVariables = true
+		case kind == TNNewEnvVar:
+			request.variables[name] = struct{}{}
+		default:
+			request.userVariables[name] = struct{}{}
+		}
+	}
+	return request, nil
+}
+
+func decodeNewEnviron(data []byte) (string, error) {
+	decoded := make([]byte, 0, len(data))
+	for i := 0; i < len(data); i++ {
+		if data[i] == TNNewEnvEsc {
+			if i+1 >= len(data) {
+				return "", errors.New("truncated Telnet NEW-ENVIRON escape")
+			}
+			i++
+		}
+		decoded = append(decoded, data[i])
+	}
+	return string(decoded), nil
+}
+
+func appendRequestedEnvironment(response *[]byte, kind byte, variables []EnvironmentVariable,
+	all bool, requested map[string]struct{}) error {
+	for _, variable := range variables {
+		_, wanted := requested[variable.Name]
+		if !all && !wanted {
+			continue
+		}
+		if variable.Name == "" {
+			return errors.New("Telnet NEW-ENVIRON variable name is empty")
+		}
+		*response = append(*response, kind)
+		*response = appendNewEnvironValue(*response, []byte(variable.Name))
+		*response = append(*response, TNNewEnvValue)
+		*response = appendNewEnvironValue(*response, []byte(variable.Value))
+	}
+	return nil
+}
+
+func appendNewEnvironValue(dst, value []byte) []byte {
+	for _, b := range value {
+		if b <= TNNewEnvUserVar {
+			dst = append(dst, TNNewEnvEsc)
+		}
+		dst = append(dst, b)
+	}
+	return dst
+}
+
+func escapeSubnegotiation(option byte, sub []byte) []byte {
+	data := []byte{TNIAC, TNSB, option}
+	for _, b := range sub {
+		data = append(data, b)
+		if b == TNIAC {
+			data = append(data, TNIAC)
+		}
+	}
+	return append(data, TNIAC, TNSE)
 }
 
 func writeAll(w io.Writer, data []byte) error {
