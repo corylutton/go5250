@@ -572,7 +572,7 @@ func TestSendRequiresInvitationAndEncodesModifiedFields(t *testing.T) {
 		t.Fatal("successful Send did not consume the host invitation")
 	}
 
-	payload := []byte{1, 2, AIDEnter, OCSetBufferAddress, 1, 1, 0xC1, 0x40, 0x40, 0x40}
+	payload := []byte{1, 2, AIDEnter, OCSetBufferAddress, 1, 2, 0xC1}
 	record, err := EncodeGDS(0, OPPutGet, payload)
 	if err != nil {
 		t.Fatal(err)
@@ -625,7 +625,7 @@ func TestSendReadInputIncludesEveryInputFieldWithoutSBA(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	record, err := EncodeGDS(0, OPPutGet, []byte{1, 2, AIDEnter, 0xE7, 0x40, 0xC2, 0x40})
+	record, err := EncodeGDS(0, OPPutGet, []byte{1, 2, AIDEnter, 0xE7, 0xC2, 0x40})
 	if err != nil {
 		t.Fatal(err)
 	}
