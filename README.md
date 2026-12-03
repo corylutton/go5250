@@ -68,8 +68,14 @@ negotiation is a separate lower-level prerequisite enforced by
 `Connection.WriteRecord`; it does not mean the 5250 host has invited input.
 
 `Screen.SetField(row, col, value)` accepts only a parsed input field (the
-coordinates are the field's first data position). The supported input-field
-format is `0x40`, with IBM code page 037 text and no field control words.
+coordinates are the field's first data position). Input fields may retain any
+valid Field Format Word flags, including bypass, shift/edit, mandatory-entry,
+and adjustment settings. Bypass and transparent fields cannot currently be
+updated with `SetField`; values use IBM code page 037 text. `Field` exposes
+`IsInput`, `IsWritable`, `IsBypass`, `IsMandatoryEnter`, `Shift`, `Adjustment`,
+and display-attribute helpers. Recognized Field Control Words are retained in
+`ControlWords`, but only metadata that does not require byte-transparent input
+is currently applied.
 `Screen.Send(aid)` serializes modified fields for Read MDT or all input fields
 for Read Input, then sends the AID. It fails unless the session is active and
 the host has invited the workstation. Its cursor address comes from the
@@ -147,7 +153,8 @@ never returned as successes. One goroutine may read at a time; writes and
 - The client responds to server-initiated Binary, EOR and Terminal-Type
   negotiations for an IBM-3477-FC. It does not negotiate NEW-ENVIRON.
 - `Screen.Parse5250` and `Screen.Send` support only the subset above. Query replies,
-  alternate screen sizes, extended fields/orders, field-mutating controls,
+  alternate screen sizes, extended fields/orders, byte-transparent field input,
+  field-mutating controls,
   save/restore, and other unimplemented operations return
   `ErrUnsupported5250Operation`. Hosts requiring those features will fail
   explicitly. The terminal type remains IBM-3477-FC, but its full capabilities

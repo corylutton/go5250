@@ -243,7 +243,8 @@ func TestParseDisplayFailureIsAtomic(t *testing.T) {
 		{"oversized field", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCStartField, 0x40, 0, 0x20, 0xff, 0xff}, nil},
 		{"overlapping field attributes", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCStartField, 0x40, 0, 0x27, 0x07, 0x7f}, nil},
 		{"unknown order", []byte{CmdESC, CmdWriteDisplay, 0, 0, 0x05}, ErrUnsupported5250Operation},
-		{"field control word", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCStartField, 0x40, 0, 0x82}, ErrUnsupported5250Operation},
+		{"truncated field control word", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCStartField, 0x40, 0, 0x82}, io.ErrUnexpectedEOF},
+		{"unknown field control word", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCStartField, 0x40, 0, 0x83}, ErrUnsupported5250Operation},
 		{"field mutation control", []byte{CmdESC, CmdWriteDisplay, 0xa0, 0}, ErrUnsupported5250Operation},
 		{"command after read", []byte{CmdESC, CmdReadMDT, 0, 0, CmdESC, CmdClearUnit}, nil},
 	}

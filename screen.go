@@ -252,7 +252,7 @@ func (s *Screen) IsReady() bool {
 func (s *Screen) InputFields() []Field {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return append([]Field(nil), s.inputFields...)
+	return cloneFields(s.inputFields)
 }
 
 // Dimensions returns the current screen row and column counts.
@@ -449,6 +449,10 @@ func (s *Screen) Send(aidKey byte) error {
 			if s.readCommand == CmdReadMDT && !s.modified[position] {
 				continue
 			}
+			if field.IsTransparent() {
+				return fmt.Errorf("%w: transparent field at row %d column %d",
+					ErrUnsupported5250Operation, field.Row, field.Col)
+			}
 			fieldValue, ok := s.fieldValues[position]
 			if !ok {
 				return fmt.Errorf("input field at row %d column %d has no value", field.Row, field.Col)
@@ -533,16 +537,23 @@ func (s *Screen) Write(row, col int, data string) error {
 // SetField updates a parsed input field and marks it modified for the next
 // Read MDT submission. row and col identify the first data position.
 func (s *Screen) SetField(row, col int, value string) error {
-	encoded, err := EncodeEBCDIC(value)
-	if err != nil {
-		return fmt.Errorf("encode input field: %w", err)
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i := range s.inputFields {
 		field := &s.inputFields[i]
 		if field.Row != row || field.Col != col {
 			continue
+		}
+		if field.IsBypass() {
+			return fmt.Errorf("input field at row %d column %d is a bypass field", row, col)
+		}
+		if field.IsTransparent() {
+			return fmt.Errorf("%w: transparent field at row %d column %d",
+				ErrUnsupported5250Operation, row, col)
+		}
+		encoded, err := EncodeEBCDIC(value)
+		if err != nil {
+			return fmt.Errorf("encode input field: %w", err)
 		}
 		if len(encoded) > field.Length {
 			return fmt.Errorf("input field at row %d column %d accepts at most %d bytes", row, col, field.Length)
@@ -560,7 +571,7 @@ func (s *Screen) SetField(row, col int, value string) error {
 		}
 		s.fieldValues[start] = value
 		field.Value = string(s.visibleBuffer()[start : start+field.Length])
-		s.Fields = append([]Field(nil), s.inputFields...)
+		s.Fields = cloneFields(s.inputFields)
 		s.modified[start] = true
 		return nil
 	}
@@ -607,7 +618,7 @@ func (s *Screen) parse5250Locked(data []byte) error {
 	next := &Screen{
 		Row:         s.Row,
 		Col:         s.Col,
-		inputFields: append([]Field(nil), s.inputFields...),
+		inputFields: cloneFields(s.inputFields),
 		Indicators:  append([]string(nil), s.Indicators...),
 		buffer:      append([]rune(nil), s.buffer...),
 		attributes:  append([]byte(nil), s.attributes...),
@@ -651,7 +662,7 @@ func (s *Screen) parse5250Locked(data []byte) error {
 	s.Row = next.Row
 	s.Col = next.Col
 	s.inputFields = next.inputFields
-	s.Fields = append([]Field(nil), next.inputFields...)
+	s.Fields = cloneFields(next.inputFields)
 	s.Indicators = next.Indicators
 	s.buffer = next.buffer
 	s.attributes = next.attributes

@@ -197,21 +197,41 @@ func (p *displayParser) startField() error {
 		return err
 	}
 	attribute := first[0]
-	input := attribute&0xe0 != 0x20
+	inputFormat := FieldFormat1(first[0])
+	input := inputFormat.IsInput()
 	var format1, format2 byte
+	var controlWords []FieldControlWord
 	if input {
 		format1 = first[0]
-		if format1 != 0x40 {
-			return p.unsupported("field format", format1)
-		}
-		format, err := p.take(2)
+		format, err := p.take(1)
 		if err != nil {
 			return err
 		}
-		format2, attribute = format[0], format[1]
-		if attribute&0xe0 != 0x20 {
-			return p.unsupported("field control word", attribute)
+		format2 = format[0]
+		for {
+			next, err := p.take(1)
+			if err != nil {
+				return err
+			}
+			attribute = next[0]
+			if DisplayAttribute(attribute).Valid() {
+				break
+			}
+			selector := FieldControlWordSelector(attribute)
+			if !selector.Valid() {
+				return p.unsupported("field control word", attribute)
+			}
+			value, err := p.take(1)
+			if err != nil {
+				return err
+			}
+			controlWords = append(controlWords, FieldControlWord{
+				Selector: selector,
+				Value:    value[0],
+			})
 		}
+	} else if !DisplayAttribute(attribute).Valid() {
+		return p.unsupported("field format", first[0])
 	}
 	lengthBytes, err := p.take(2)
 	if err != nil {
@@ -232,6 +252,7 @@ func (p *displayParser) startField() error {
 	field := Field{
 		Row: start/p.screen.Col + 1, Col: start%p.screen.Col + 1,
 		Format1: format1, Format2: format2, Attrib: attribute, Length: length,
+		ControlWords: controlWords,
 	}
 	replaced := false
 	for i, existing := range p.screen.inputFields {
