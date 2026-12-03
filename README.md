@@ -36,10 +36,11 @@ The launch configuration inherits VS Code's environment; optional overrides can
 also be placed in its `env` object. There is no need to store credentials in the
 workspace or launch configuration.
 
-The harness waits for a Write Display and a host Read MDT/Read Input invitation,
-potentially across multiple records, rather than treating the first record or
-an idle timeout as a complete screen. The printed screen preserves rows and
-columns; attributes, null cells, and nondisplay fields appear as spaces.
+The harness waits for a Write Display and a host Read MDT, Read MDT Alternate,
+or Read Input invitation, potentially across multiple records, rather than
+treating the first record or an idle timeout as a complete screen. The printed
+screen preserves rows and columns; attributes, null cells, and nondisplay
+fields appear as spaces.
 
 Live PUB400 checks are manual and are not run by tests or CI. Run only one
 session at a time and respect the host's connection limits.
@@ -89,25 +90,39 @@ invitation does not guarantee a changed screen or application-level success.
 Serialize send/wait/edit sequences when sharing a screen across goroutines.
 Read MDT responses identify each modified field by its first data position,
 not the preceding display-attribute position.
+When processing a connection with `Run` or `Receive`, server device Query
+commands are answered automatically. The terminal also accepts
+startup/configuration flow records and handles Message On/Off, Clear Unit
+Alternate (27x132), and the control-character bits needed by that flow.
 Function-key data masks in Start of Header are honored for F1 through F24.
 Use `InputFields()` for a snapshot of field metadata while a session is running.
 `Screen.Write` remains a local screen buffer operation; it does not change input
 fields or send data to the host.
 There is no application-level success acknowledgment for a sent input record;
 the next host record and transport errors determine the outcome.
+Save Screen Immediate requests are acknowledged with a bounded, versioned
+`04 12`-prefixed token associated with an in-memory snapshot. Saved states are session-local,
+limited to eight entries, and discarded on disconnect. Restore Screen requests
+resolve the returned token atomically; restoration does not itself grant a new
+read invitation, which must arrive in a subsequent host record.
 
 `Screen.Write` and `Screen.ReadRange` use 1-based row and column positions.
 Parsed `Field.Row` and `Field.Col` coordinates are also 1-based;
 `Screen.Dimensions()` reports the current screen dimensions.
+When processing a connection with `Run` or `Receive`, Read Screen Immediate
+requests are answered automatically with the current row-major screen image
+encoded in IBM code page 037, with display attribute cells preserved in their
+original positions.
 
 GDS display-flow records and the startup/configuration flow record are decoded
 separately; startup records are accepted without mutating display state.
-The implemented display subset is Clear Unit (24x80), Write Display, Start of Header,
-Set Buffer Address, Insert/Move Cursor, Repeat to Address, basic Start Field,
-terminal Read MDT/Read Input commands, and Cancel Invite, carried in Output,
-Put/Get, and Invite records. Text uses IBM code page 037. Only zero CC1 and CC2
-alarm/unlock bits are accepted. Malformed lengths/addresses and unsupported
-commands fail without committing partial record changes.
+The implemented display subset includes Clear Unit, Write Display, Start of
+Header, Set Buffer Address, Insert/Move Cursor, Repeat to Address, basic Start
+Field, terminal Read MDT/Read MDT Alternate/Read Input commands, Read Screen
+Immediate, and Cancel Invite, carried in Output, Put/Get, Invite, Save,
+Restore, and Read Screen records. Text uses IBM code page 037. Malformed
+lengths/addresses and unsupported commands fail without committing partial
+record changes.
 
 RFC 2877 updates RFC 1205, and RFC 4777 obsoletes RFC 2877.
 
@@ -150,7 +165,9 @@ EOR; it requires negotiation to have completed through `ReadRecord`.
 `EncodeGDS` builds an unescaped record for `WriteRecord`. The payload returned
 by `DecodeGDS` aliases its input.
 
-Run the record-inspection demo with `go run ./examples/demo hostname:23`.
+Run the application-specific interactive demo with
+`go run ./examples/demo hostname:23`. It performs a fixed login/menu workflow;
+review and adapt it before using it with another host.
 
 `Dial` applies a connection timeout; `DialContext` allows callers to control
 connection setup. Reads have no automatic timeout. To control read deadlines,
@@ -165,18 +182,18 @@ never returned as successes. One goroutine may read at a time; writes and
   NEW-ENVIRON negotiations for an IBM-3477-FC. `NewConnectionWithConfig`
   controls the terminal type and standard/user environment variables. IBM
   `IBMRSEED` request data is echoed as required by the enhanced handshake.
-- `Screen.Parse5250` and `Screen.Send` support only the subset above. Query replies,
-  alternate screen sizes, extended fields/orders, byte-transparent field input,
-  field-mutating controls,
-  save/restore, and other unimplemented operations return
+- `Screen.Parse5250` and `Screen.Send` support only the subset above. Unsupported
+  extended fields/orders, byte-transparent field input, and other unimplemented
+  operations return
   `ErrUnsupported5250Operation`. Hosts requiring those features will fail
   explicitly. The terminal type remains IBM-3477-FC, but its full capabilities
   are not implemented; this is not a general-purpose emulator.
 - `IsReady` reflects the most recently processed host invitation. It cannot
   guarantee upstream availability between records; failed reads or writes are
-  surfaced as session errors. Direct concurrent access to exported `Fields`,
-  `Row`, `Col`, or `Indicators` while `Run` is active is not synchronized; use
-  `InputFields()` and `Dimensions()` for safe snapshots.
+  surfaced as session errors. Direct concurrent access to the exported `Row`
+  and `Col` fields while `Run` is active is not synchronized; use
+  `InputFields()`, `Dimensions()`, `Cursor()`, `KeyboardUnlocked()`, and
+  `MessageWaiting()` for safe snapshots.
 - Local `Screen.Write` does not send input or validate fields. Code page 037
   encoding remains available via `EncodeEBCDIC`.
 - Plain Telnet is unencrypted; do not send credentials over an untrusted

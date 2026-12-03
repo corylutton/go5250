@@ -2,6 +2,7 @@ package go5250
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -295,6 +296,29 @@ func TestGDSRecordAcrossTelnet(t *testing.T) {
 	want = append(want, stream[len(negotiation):]...)
 	if !bytes.Equal(wire.output.Bytes(), want) {
 		t.Fatalf("outgoing record = %x, want %x", wire.output.Bytes(), want)
+	}
+}
+
+func TestQueryReplyMatchesCapture(t *testing.T) {
+	reply, err := NewConnection(nil).QueryReply()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := hex.DecodeString("005112a00000040080030000880044d9708006000302000000000000000000000000000000000001f3f1f7f9f0f0f20101000000701201f40000007b3100000fc800000000000000000000000000000000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(reply, want) {
+		t.Fatalf("query reply = %x, want %x", reply, want)
+	}
+	config := DefaultConnectionConfig()
+	config.DeviceType = "abc"
+	if _, err := NewConnectionWithConfig(nil, config).QueryReply(); err == nil {
+		t.Fatal("non-numeric device type unexpectedly accepted")
+	}
+	config.DeviceType = "12345"
+	if _, err := NewConnectionWithConfig(nil, config).QueryReply(); err == nil {
+		t.Fatal("oversized device type unexpectedly accepted")
 	}
 }
 

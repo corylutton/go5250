@@ -15,7 +15,9 @@
 package go5250
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"slices"
@@ -99,7 +101,10 @@ const (
 	OCWriteAttribute    = 0x12
 	OCStartField        = 0x1D
 	OCWriteDisplayField = 0x15
-	OCClearAlternate    = 0x20
+
+	CmdClearUnitAlternate = 0x20
+	CmdReadMDTAlternate   = 0x82
+	CmdReadImmediateAlt   = 0x83
 )
 
 var (
@@ -114,17 +119,24 @@ type Screen struct {
 	Row int
 	Col int
 
-	buffer      []rune
-	attributes  []byte
-	headerData  []byte
-	address     int
-	cursor      int
-	displayed   bool
-	readPending bool
-	invited     bool
-	readCommand byte
+	buffer            []rune
+	attributes        []byte
+	headerData        []byte
+	address           int
+	cursor            int
+	displayed         bool
+	readPending       bool
+	invited           bool
+	readCommand       byte
+	keyboardUnlocked  bool
+	messageWaiting    bool
+	queryPending      bool
+	pendingSave       []byte
+	pendingReadScreen []byte
 
 	inputFields  []Field
+	savedScreens []savedScreen
+	saveSequence uint64
 	mu           sync.RWMutex
 	connection   *Connection
 	running      bool
@@ -132,6 +144,28 @@ type Screen struct {
 	runErr       error
 	runDone      chan error
 	stateChanged chan struct{}
+}
+
+const maxSavedScreens = 8
+const savedScreenMarker = 0x12
+
+type savedScreen struct {
+	token [16]byte
+	state screenState
+}
+
+type screenState struct {
+	Row, Col             int
+	Buffer               []rune
+	Attributes           []byte
+	HeaderData           []byte
+	Address, Cursor      int
+	Displayed            bool
+	ReadPending, Invited bool
+	ReadCommand          byte
+	KeyboardUnlocked     bool
+	MessageWaiting       bool
+	InputFields          []Field
 }
 
 // NewScreen creates an unconnected screen with 27-by-132 dimensions.
@@ -187,6 +221,10 @@ func (s *Screen) disconnect(expected *Connection) error {
 		s.running = false
 		s.runErr = nil
 		s.resetState()
+		s.savedScreens = nil
+		s.pendingSave = nil
+		s.pendingReadScreen = nil
+		s.saveSequence = 0
 		s.signalStateLocked()
 		s.mu.Unlock()
 		return nil
@@ -195,6 +233,10 @@ func (s *Screen) disconnect(expected *Connection) error {
 	s.running = false
 	s.runErr = nil
 	s.resetState()
+	s.savedScreens = nil
+	s.pendingSave = nil
+	s.pendingReadScreen = nil
+	s.saveSequence = 0
 	s.signalStateLocked()
 	s.mu.Unlock()
 	return conn.Close()
@@ -232,6 +274,20 @@ func (s *Screen) IsReady() bool {
 	return s.running && s.connection != nil && s.invited && s.readPending
 }
 
+// KeyboardUnlocked reports the keyboard state most recently received in CC2.
+func (s *Screen) KeyboardUnlocked() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.keyboardUnlocked
+}
+
+// MessageWaiting reports the host message-light state.
+func (s *Screen) MessageWaiting() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.messageWaiting
+}
+
 // InputFields returns a copy of the parsed input fields, safe to inspect while
 // Run or Connect is processing host records.
 func (s *Screen) InputFields() []Field {
@@ -245,6 +301,17 @@ func (s *Screen) Dimensions() (rows, columns int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.Row, s.Col
+}
+
+// Cursor returns the one-based current cursor position. It returns 0, 0 when
+// the screen has no valid cursor address.
+func (s *Screen) Cursor() (row, col int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.Col <= 0 || s.cursor < 0 || s.cursor >= len(s.buffer) {
+		return 0, 0
+	}
+	return s.cursor/s.Col + 1, s.cursor%s.Col + 1
 }
 
 // WaitReady waits until the active session receives a host read invitation.
@@ -304,6 +371,7 @@ func (s *Screen) waitReadyFor(ctx context.Context, initialScreen bool, expected 
 	}
 }
 
+// start initializes the screen with the given connection and prepares it for running.
 func (s *Screen) start(conn *Connection) error {
 	if conn == nil {
 		return errConnectionClosed
@@ -314,6 +382,10 @@ func (s *Screen) start(conn *Connection) error {
 		return errors.New("5250 screen is already connected")
 	}
 	s.resetState()
+	s.savedScreens = nil
+	s.saveSequence = 0
+	s.pendingSave = nil
+	s.pendingReadScreen = nil
 	s.connection = conn
 	s.running = true
 	s.runErr = nil
@@ -322,6 +394,7 @@ func (s *Screen) start(conn *Connection) error {
 	return nil
 }
 
+// runLoop continuously reads and processes 5250 screen records from the connection until an error occurs or the connection is closed.
 func (s *Screen) runLoop(conn *Connection) error {
 	var runErr error
 	for {
@@ -388,6 +461,7 @@ func (s *Screen) ReadRange(row, col, length int) string {
 	return string(s.visibleBuffer()[start:end])
 }
 
+// Send transmits the specified AID key to the host. It requires that the screen be locked.
 func (s *Screen) Send(aidKey byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -395,6 +469,7 @@ func (s *Screen) Send(aidKey byte) error {
 	return s.sendLocked(aidKey)
 }
 
+// SendAt positions the cursor at the specified 1-based row and column, then transmits the AID key to the host. It requires that the screen be locked.
 func (s *Screen) SendAt(row, col int, aidKey byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -452,7 +527,7 @@ func (s *Screen) sendLocked(aidKey byte) error {
 	if !s.invited || !s.readPending {
 		return ErrHostNotInvited
 	}
-	if s.readCommand != CmdReadMDT && s.readCommand != CmdReadInput {
+	if s.readCommand != CmdReadMDT && s.readCommand != CmdReadMDTAlternate && s.readCommand != CmdReadInput {
 		return fmt.Errorf("%w: read command 0x%02x", ErrUnsupported5250Operation, s.readCommand)
 	}
 
@@ -472,7 +547,7 @@ func (s *Screen) sendLocked(aidKey byte) error {
 				field.Length > len(s.buffer)-position {
 				return fmt.Errorf("input field at row %d column %d has invalid bounds", field.Row, field.Col)
 			}
-			if s.readCommand == CmdReadMDT && !field.locallyModified {
+			if (s.readCommand == CmdReadMDT || s.readCommand == CmdReadMDTAlternate) && !field.locallyModified {
 				continue
 			}
 			if field.IsTransparent() {
@@ -486,13 +561,13 @@ func (s *Screen) sendLocked(aidKey byte) error {
 			if len(value) > field.Length {
 				return fmt.Errorf("input field at row %d column %d exceeds %d bytes", field.Row, field.Col, field.Length)
 			}
-			if s.readCommand == CmdReadMDT {
+			if s.readCommand == CmdReadMDT || s.readCommand == CmdReadMDTAlternate {
 				payload = append(payload, OCSetBufferAddress, byte(field.Row), byte(field.Col))
 			}
 			payload = append(payload, value...)
 		}
 	}
-	record, err := EncodeGDS(0, OPPutGet, payload)
+	record, err := EncodeGDS(gdsClientFlags, OPPutGet, payload)
 	if err != nil {
 		return err
 	}
@@ -518,6 +593,7 @@ func (s *Screen) sendLocked(aidKey byte) error {
 	return nil
 }
 
+// validAIDKey checks if the given AID key is recognized and supported by the protocol.
 func validAIDKey(aidKey byte) bool {
 	switch {
 	case aidKey >= AIDF1 && aidKey <= AIDF12,
@@ -624,6 +700,7 @@ func (s *Screen) Parse5250(data []byte) error {
 	return s.parse5250Locked(data)
 }
 
+// parse5250Locked applies one unescaped GDS record to the screen while holding the lock. It supports the sign-in display subset; other operations return ErrUnsupported5250Operation.
 func (s *Screen) parse5250Locked(data []byte) error {
 	gds, payload, err := DecodeGDS(data)
 	if err != nil {
@@ -632,11 +709,48 @@ func (s *Screen) parse5250Locked(data []byte) error {
 	if gds.FlowType == GDSFlowStartup {
 		return nil
 	}
-	if gds.OpCode == OPNone && gds.Flags == 0 && len(payload) == 0 {
-		return nil
-	}
 	if gds.Flags != 0 {
 		return fmt.Errorf("%w: flags 0x%04x", ErrUnsupported5250Operation, gds.Flags)
+	}
+	switch gds.OpCode {
+	case OPSave:
+		if len(payload) != 2 || payload[0] != CmdESC || payload[1] != CmdSaveImmediate {
+			return fmt.Errorf("invalid 5250 save screen request: got %d payload bytes", len(payload))
+		}
+		s.pendingSave = s.saveScreenLocked()
+		return nil
+	case OPReadScreen:
+		if len(payload) != 2 || payload[0] != CmdESC || payload[1] != CmdReadScreenImmediate {
+			return fmt.Errorf("invalid 5250 read screen request: got %d payload bytes", len(payload))
+		}
+		image, err := s.readScreenImageLocked()
+		if err != nil {
+			return fmt.Errorf("encode 5250 read screen response: %w", err)
+		}
+		s.pendingReadScreen = image
+		return nil
+	case OPRestore:
+		if err := s.restoreScreenLocked(payload); err != nil {
+			return fmt.Errorf("restore 5250 screen: %w", err)
+		}
+		return nil
+	case OPMessageOn:
+		if len(payload) != 0 {
+			return fmt.Errorf("message-on record must not contain a payload")
+		}
+		s.messageWaiting = true
+		s.signalStateLocked()
+		return nil
+	case OPMessageOff:
+		if len(payload) != 0 {
+			return fmt.Errorf("message-off record must not contain a payload")
+		}
+		s.messageWaiting = false
+		s.signalStateLocked()
+		return nil
+	}
+	if gds.OpCode == OPNone && gds.Flags == 0 && len(payload) == 0 {
+		return nil
 	}
 	if gds.OpCode == OPCancelInvite {
 		if len(payload) != 0 {
@@ -659,18 +773,20 @@ func (s *Screen) parse5250Locked(data []byte) error {
 
 	// Create a new screen state based on the current state and the GDS record.
 	next := &Screen{
-		Row:         s.Row,
-		Col:         s.Col,
-		inputFields: cloneFields(s.inputFields),
-		buffer:      append([]rune(nil), s.buffer...),
-		attributes:  append([]byte(nil), s.attributes...),
-		headerData:  append([]byte(nil), s.headerData...),
-		address:     s.address,
-		cursor:      s.cursor,
-		displayed:   s.displayed,
-		readPending: readPending,
-		invited:     gds.OpCode == OPInvite || gds.OpCode == OPPutGet,
-		readCommand: readCommand,
+		Row:              s.Row,
+		Col:              s.Col,
+		inputFields:      cloneFields(s.inputFields),
+		buffer:           append([]rune(nil), s.buffer...),
+		attributes:       append([]byte(nil), s.attributes...),
+		headerData:       append([]byte(nil), s.headerData...),
+		address:          s.address,
+		cursor:           s.cursor,
+		displayed:        s.displayed,
+		readPending:      readPending,
+		invited:          gds.OpCode == OPInvite || gds.OpCode == OPPutGet,
+		readCommand:      readCommand,
+		keyboardUnlocked: s.keyboardUnlocked,
+		messageWaiting:   s.messageWaiting,
 	}
 
 	// Parse the display payload and update the next screen state accordingly.
@@ -709,6 +825,9 @@ func (s *Screen) parse5250Locked(data []byte) error {
 	s.readPending = next.readPending
 	s.invited = next.invited
 	s.readCommand = next.readCommand
+	s.keyboardUnlocked = next.keyboardUnlocked
+	s.messageWaiting = next.messageWaiting
+	s.queryPending = next.queryPending
 	s.signalStateLocked()
 	return nil
 }
@@ -768,6 +887,7 @@ func (s *Screen) Receive(conn *Connection) error {
 	}
 }
 
+// processRecord handles a single 5250 screen record. If activeSession is true, it requires the screen to be running and locked. It acknowledges Cancel Invite records, sends pending saves and read screen responses, and handles query replies.
 func (s *Screen) processRecord(conn *Connection, data []byte, activeSession bool) error {
 	if activeSession {
 		s.mu.Lock()
@@ -778,10 +898,10 @@ func (s *Screen) processRecord(conn *Connection, data []byte, activeSession bool
 		err := s.parse5250Locked(data)
 		s.mu.Unlock()
 		if err != nil {
-			return err
+			return gdsProcessError(data, err)
 		}
 	} else if err := s.Parse5250(data); err != nil {
-		return err
+		return gdsProcessError(data, err)
 	}
 	gds, _, err := DecodeGDS(data)
 	if err != nil {
@@ -796,9 +916,165 @@ func (s *Screen) processRecord(conn *Connection, data []byte, activeSession bool
 			return fmt.Errorf("acknowledge 5250 cancel invite: %w", err)
 		}
 	}
+	s.mu.Lock()
+	pendingSave := append([]byte(nil), s.pendingSave...)
+	s.mu.Unlock()
+	if len(pendingSave) != 0 {
+		payload := append([]byte{CmdESC, savedScreenMarker}, pendingSave...)
+		response, err := EncodeGDS(gdsClientFlags, OPSave, payload)
+		if err != nil {
+			return err
+		}
+		if err := conn.WriteRecord(response); err != nil {
+			return fmt.Errorf("save 5250 screen: %w", err)
+		}
+		s.mu.Lock()
+		if bytes.Equal(s.pendingSave, pendingSave) {
+			s.pendingSave = nil
+		}
+		s.mu.Unlock()
+	}
+	s.mu.Lock()
+	queryPending := s.queryPending
+	s.mu.Unlock()
+	if queryPending {
+		response, err := conn.QueryReply()
+		if err != nil {
+			return fmt.Errorf("build 5250 query reply: %w", err)
+		}
+		if err := conn.WriteRecord(response); err != nil {
+			return fmt.Errorf("send 5250 query reply: %w", err)
+		}
+		s.mu.Lock()
+		s.queryPending = false
+		s.signalStateLocked()
+		s.mu.Unlock()
+	}
+	s.mu.Lock()
+	readScreenImage := append([]byte(nil), s.pendingReadScreen...)
+	s.mu.Unlock()
+	if len(readScreenImage) != 0 {
+		response, err := EncodeGDS(gdsClientFlags, OPReadScreen, readScreenImage)
+		if err != nil {
+			return fmt.Errorf("encode 5250 read screen response: %w", err)
+		}
+		if err := conn.WriteRecord(response); err != nil {
+			return fmt.Errorf("send 5250 read screen response: %w", err)
+		}
+		s.mu.Lock()
+		if bytes.Equal(s.pendingReadScreen, readScreenImage) {
+			s.pendingReadScreen = nil
+		}
+		s.signalStateLocked()
+		s.mu.Unlock()
+	}
 	return nil
 }
 
+// gdsProcessError formats an error message for a failed GDS operation, including the opcode, flow, flags, and payload length.
+func gdsProcessError(data []byte, err error) error {
+	gds, payload, decodeErr := DecodeGDS(data)
+	if decodeErr != nil {
+		return err
+	}
+	return fmt.Errorf("GDS %s opcode 0x%02x, flow 0x%04x, flags 0x%04x, payload %d bytes: %w",
+		gdsOpCodeName(gds.OpCode), gds.OpCode, gds.FlowType, gds.Flags, len(payload), err)
+}
+
+// saveScreenLocked captures the current screen state and returns a token representing the saved screen. It must be called with the screen lock held.
+func (s *Screen) saveScreenLocked() []byte {
+	s.saveSequence++
+	var token [16]byte
+	copy(token[:], "G525S\x01")
+	binary.BigEndian.PutUint64(token[8:], s.saveSequence)
+	state := screenState{
+		Row:              s.Row,
+		Col:              s.Col,
+		Buffer:           append([]rune(nil), s.buffer...),
+		Attributes:       append([]byte(nil), s.attributes...),
+		HeaderData:       append([]byte(nil), s.headerData...),
+		Address:          s.address,
+		Cursor:           s.cursor,
+		Displayed:        s.displayed,
+		ReadPending:      s.readPending,
+		Invited:          s.invited,
+		ReadCommand:      s.readCommand,
+		KeyboardUnlocked: s.keyboardUnlocked,
+		MessageWaiting:   s.messageWaiting,
+		InputFields:      cloneFields(s.inputFields),
+	}
+	if len(s.savedScreens) == maxSavedScreens {
+		copy(s.savedScreens, s.savedScreens[1:])
+		s.savedScreens = s.savedScreens[:maxSavedScreens-1]
+	}
+	s.savedScreens = append(s.savedScreens, savedScreen{token: token, state: state})
+	return append([]byte(nil), token[:]...)
+}
+
+// readScreenImageLocked generates the current screen image in EBCDIC encoding, incorporating attribute bytes. It must be called with the screen lock held.
+func (s *Screen) readScreenImageLocked() ([]byte, error) {
+	image, err := EncodeEBCDIC(string(s.buffer))
+	if err != nil {
+		return nil, err
+	}
+	if len(image) != len(s.attributes) {
+		return nil, fmt.Errorf("encoded screen size %d does not match %d cells", len(image), len(s.attributes))
+	}
+	for i, attribute := range s.attributes {
+		if attribute != 0 {
+			image[i] = attribute
+		}
+	}
+	return image, nil
+}
+
+// restoreScreenLocked restores the screen state from a previously saved token. It must be called with the screen lock held.
+func (s *Screen) restoreScreenLocked(payload []byte) error {
+	const envelopeLen = 18
+	if len(payload) != envelopeLen {
+		return fmt.Errorf("invalid save envelope length %d, want %d", len(payload), envelopeLen)
+	}
+	if payload[0] != CmdESC || payload[1] != savedScreenMarker {
+		return fmt.Errorf("invalid save envelope marker")
+	}
+	var token [16]byte
+	copy(token[:], payload[2:])
+	for _, saved := range s.savedScreens {
+		if saved.token != token {
+			continue
+		}
+		s.applyScreenStateLocked(saved.state)
+		s.readPending = false
+		s.invited = false
+		s.readCommand = 0
+		s.queryPending = false
+		s.pendingSave = nil
+		s.pendingReadScreen = nil
+		s.signalStateLocked()
+		return nil
+	}
+	return errors.New("unknown save token")
+}
+
+// applyScreenStateLocked applies the given screen state to the current screen. It must be called with the screen lock held.
+func (s *Screen) applyScreenStateLocked(state screenState) {
+	s.Row = state.Row
+	s.Col = state.Col
+	s.buffer = append([]rune(nil), state.Buffer...)
+	s.attributes = append([]byte(nil), state.Attributes...)
+	s.headerData = append([]byte(nil), state.HeaderData...)
+	s.address = state.Address
+	s.cursor = state.Cursor
+	s.displayed = state.Displayed
+	s.readPending = state.ReadPending
+	s.invited = state.Invited
+	s.readCommand = state.ReadCommand
+	s.keyboardUnlocked = state.KeyboardUnlocked
+	s.messageWaiting = state.MessageWaiting
+	s.inputFields = cloneFields(state.InputFields)
+}
+
+// resetState clears the current screen state, preparing it for a fresh session.
 func (s *Screen) resetState() {
 	s.inputFields = nil
 	s.headerData = nil
@@ -808,9 +1084,13 @@ func (s *Screen) resetState() {
 	s.readPending = false
 	s.invited = false
 	s.readCommand = 0
+	s.keyboardUnlocked = false
+	s.queryPending = false
+	s.pendingReadScreen = nil
 	s.resetBuffer()
 }
 
+// signalStateLocked notifies any listeners that the screen state has changed. It must be called with the screen lock held.
 func (s *Screen) signalStateLocked() {
 	if s.stateChanged == nil {
 		s.stateChanged = make(chan struct{})
@@ -820,6 +1100,7 @@ func (s *Screen) signalStateLocked() {
 	s.stateChanged = make(chan struct{})
 }
 
+// resetBuffer clears the screen buffer and attributes, initializing them to default values.
 func (s *Screen) resetBuffer() {
 	s.buffer = make([]rune, s.Row*s.Col)
 	s.attributes = make([]byte, len(s.buffer))
@@ -828,6 +1109,7 @@ func (s *Screen) resetBuffer() {
 	}
 }
 
+// visibleBuffer returns a copy of the screen buffer with display attributes applied, replacing non-display characters with spaces.
 func (s *Screen) visibleBuffer() []rune {
 	text := append([]rune(nil), s.buffer...)
 	attribute := AttributeGreen

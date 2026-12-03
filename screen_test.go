@@ -14,12 +14,488 @@ import (
 	"time"
 )
 
-func TestParse5250RejectsUnsupportedQuery(t *testing.T) {
-	// RFC 1205 section 4.1: Write Structured Field Query.
+func TestParse5250RecognizesQuery(t *testing.T) {
 	record := []byte{0x00, 0x11, 0x12, 0xa0, 0, 0, 4, 0, 0, 3, 4, 0xf3, 0, 5, 0xd9, 0x70, 0}
 	screen := NewScreen()
-	if err := screen.Parse5250(record); !errors.Is(err, ErrUnsupported5250Operation) {
-		t.Fatalf("Parse5250() = %v, want unsupported operation", err)
+	if err := screen.Parse5250(record); err != nil {
+		t.Fatalf("Parse5250() = %v", err)
+	}
+	screen.mu.RLock()
+	pending := screen.queryPending
+	screen.mu.RUnlock()
+	if !pending {
+		t.Fatal("query was not marked for response")
+	}
+}
+
+func TestProcessRecordAutomaticallyAnswersQuery(t *testing.T) {
+	query, err := EncodeGDS(0, OPPutGet, []byte{
+		CmdESC, CmdWriteStructured, 0x00, 0x05, 0xd9, 0x70, 0x00,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := screenWire(t, query)
+	conn := NewConnection(wire)
+	record, err := conn.ReadRecord()
+	if err != nil {
+		t.Fatal(err)
+	}
+	screen := NewScreen()
+	if err := screen.processRecord(conn, record, false); err != nil {
+		t.Fatal(err)
+	}
+	reply, err := conn.QueryReply()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := append(append([]byte(nil), negotiationResponse...), screenRecordWire(t, reply)...)
+	if !bytes.Equal(wire.output.Bytes(), want) {
+		t.Fatalf("output = %x, want %x", wire.output.Bytes(), want)
+	}
+	screen.mu.RLock()
+	pending := screen.queryPending
+	screen.mu.RUnlock()
+	if pending {
+		t.Fatal("answered query remained pending")
+	}
+}
+
+func TestParseMessageIndicators(t *testing.T) {
+	screen := NewScreen()
+	if err := screen.Parse5250(screenRecord(t, OPMessageOn, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if !screen.MessageWaiting() {
+		t.Fatal("message on did not set indicator")
+	}
+	if err := screen.Parse5250(screenRecord(t, OPMessageOff, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if screen.MessageWaiting() {
+		t.Fatal("message off did not clear indicator")
+	}
+	if err := screen.Parse5250(screenRecord(t, OPMessageOn, []byte{1})); err == nil {
+		t.Fatal("message record with payload unexpectedly accepted")
+	}
+}
+
+func TestSaveScreenRequestAndResponse(t *testing.T) {
+	request := screenRecord(t, OPSave, []byte{CmdESC, CmdSaveImmediate})
+	wire := screenWire(t, request)
+	conn := NewConnection(wire)
+	if _, err := conn.ReadRecord(); err != nil {
+		t.Fatal(err)
+	}
+	screen := NewScreen()
+	screen.Row, screen.Col = 24, 80
+	screen.resetBuffer()
+	screen.buffer[0] = 'A'
+	screen.attributes[1] = 0x24
+	screen.address = 3
+	screen.cursor = 4
+	screen.displayed = true
+	screen.readPending = true
+	screen.invited = true
+	screen.readCommand = CmdReadMDT
+	screen.keyboardUnlocked = true
+	screen.messageWaiting = true
+	screen.headerData = []byte{1, 2, 3}
+	screen.inputFields = []Field{{
+		Row: 1, Col: 2, Length: 4, Value: "DATA", Format1: 0x40,
+		inputValue: "DATA", locallyModified: true,
+	}}
+	before := screen.saveSnapshotForTest()
+
+	if err := screen.processRecord(conn, request, false); err != nil {
+		t.Fatal(err)
+	}
+	responseBytes := bytes.TrimPrefix(wire.output.Bytes(), negotiationResponse)
+	response, payload, err := DecodeGDS(responseBytes[:len(responseBytes)-2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Flags != gdsClientFlags || response.OpCode != OPSave || len(payload) != 18 {
+		t.Fatalf("save response = %+v payload %x", response, payload)
+	}
+	if payload[0] != CmdESC || payload[1] != savedScreenMarker {
+		t.Fatalf("save response marker = %x", payload[:2])
+	}
+	screen.mu.RLock()
+	defer screen.mu.RUnlock()
+	if len(screen.savedScreens) != 1 {
+		t.Fatalf("saved screens = %d, want 1", len(screen.savedScreens))
+	}
+	saved := screen.savedScreens[0]
+	if !bytes.Equal(saved.token[:], payload[2:]) {
+		t.Fatalf("response token = %x, want %x", payload[2:], saved.token)
+	}
+	if !reflect.DeepEqual(saved.state, before) {
+		t.Fatal("saved state does not match screen")
+	}
+	after := screenState{
+		Row: screen.Row, Col: screen.Col,
+		Buffer:     append([]rune(nil), screen.buffer...),
+		Attributes: append([]byte(nil), screen.attributes...),
+		HeaderData: append([]byte(nil), screen.headerData...),
+		Address:    screen.address, Cursor: screen.cursor,
+		Displayed: screen.displayed, ReadPending: screen.readPending, Invited: screen.invited,
+		ReadCommand: screen.readCommand, KeyboardUnlocked: screen.keyboardUnlocked,
+		MessageWaiting: screen.messageWaiting, InputFields: cloneFields(screen.inputFields),
+	}
+	if !reflect.DeepEqual(after, before) {
+		t.Fatal("save request changed active screen state")
+	}
+	if len(screen.pendingSave) != 0 {
+		t.Fatal("save response remained pending")
+	}
+}
+
+func TestReadScreenRequestAndResponse(t *testing.T) {
+	request := screenRecord(t, OPReadScreen, []byte{CmdESC, CmdReadScreenImmediate})
+	wire := screenWire(t, request)
+	conn := NewConnection(wire)
+	if _, err := conn.ReadRecord(); err != nil {
+		t.Fatal(err)
+	}
+	screen := NewScreen()
+	screen.Row, screen.Col = 24, 80
+	screen.resetBuffer()
+	screen.buffer[0] = 'A'
+	screen.buffer[1] = 'B'
+	screen.attributes[1] = 0x24
+	screen.displayed = true
+	screen.readPending = true
+	screen.invited = true
+	screen.readCommand = CmdReadMDT
+
+	if err := screen.processRecord(conn, request, false); err != nil {
+		t.Fatal(err)
+	}
+	outgoing := bytes.TrimPrefix(wire.output.Bytes(), negotiationResponse)
+	response, payload, err := DecodeGDS(outgoing[:len(outgoing)-2])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if response.Flags != gdsClientFlags || response.OpCode != OPReadScreen {
+		t.Fatalf("read screen response header = %+v", response)
+	}
+	if len(payload) != screen.Row*screen.Col {
+		t.Fatalf("read screen image = %d bytes, want %d", len(payload), screen.Row*screen.Col)
+	}
+	wantPrefix := []byte{0xc1, 0x24, 0x40, 0x40}
+	if !bytes.Equal(payload[:len(wantPrefix)], wantPrefix) {
+		t.Fatalf("read screen prefix = %x, want %x", payload[:len(wantPrefix)], wantPrefix)
+	}
+	if len(screen.pendingReadScreen) != 0 {
+		t.Fatal("read screen response remained pending")
+	}
+	if !screen.displayed || !screen.readPending || !screen.invited || screen.readCommand != CmdReadMDT {
+		t.Fatal("read screen response changed display or invitation state")
+	}
+}
+
+func TestReadScreenRequestValidation(t *testing.T) {
+	screen := NewScreen()
+	for _, payload := range [][]byte{
+		nil,
+		{CmdESC},
+		{CmdWriteDisplay, CmdReadScreenImmediate},
+		{CmdESC, CmdReadImmediate},
+		{CmdESC, CmdReadScreenImmediate, 0},
+	} {
+		err := screen.Parse5250(screenRecord(t, OPReadScreen, payload))
+		if err == nil || !strings.Contains(err.Error(), "invalid 5250 read screen request") {
+			t.Fatalf("read screen payload %x = %v, want validation error", payload, err)
+		}
+	}
+	if len(screen.pendingReadScreen) != 0 {
+		t.Fatal("invalid request retained a read screen response")
+	}
+}
+
+func (s *Screen) saveSnapshotForTest() screenState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return screenState{
+		Row: s.Row, Col: s.Col,
+		Buffer:     append([]rune(nil), s.buffer...),
+		Attributes: append([]byte(nil), s.attributes...),
+		HeaderData: append([]byte(nil), s.headerData...),
+		Address:    s.address, Cursor: s.cursor,
+		Displayed: s.displayed, ReadPending: s.readPending, Invited: s.invited,
+		ReadCommand: s.readCommand, KeyboardUnlocked: s.keyboardUnlocked,
+		MessageWaiting: s.messageWaiting, InputFields: cloneFields(s.inputFields),
+	}
+}
+
+func TestSaveScreenRequestValidationAndBounds(t *testing.T) {
+	screen := NewScreen()
+	for _, payload := range [][]byte{
+		nil, {CmdESC}, {CmdWriteDisplay, CmdSaveImmediate},
+		{CmdESC, CmdSaveImmediate, 0},
+	} {
+		record := screenRecord(t, OPSave, payload)
+		if err := screen.Parse5250(record); err == nil {
+			t.Fatalf("invalid save request %x unexpectedly accepted", payload)
+		}
+	}
+	for i := 0; i < maxSavedScreens+3; i++ {
+		request := screenRecord(t, OPSave, []byte{CmdESC, CmdSaveImmediate})
+		if err := screen.Parse5250(request); err != nil {
+			t.Fatal(err)
+		}
+	}
+	screen.mu.RLock()
+	defer screen.mu.RUnlock()
+	if len(screen.savedScreens) != maxSavedScreens {
+		t.Fatalf("saved screens = %d, want %d", len(screen.savedScreens), maxSavedScreens)
+	}
+	if screen.savedScreens[0].token[15] != 4 {
+		t.Fatalf("oldest retained token = %x", screen.savedScreens[0].token)
+	}
+}
+
+func TestDisconnectDiscardsSavedScreens(t *testing.T) {
+	screen := NewScreen()
+	if err := screen.Parse5250(screenRecord(t, OPSave, []byte{CmdESC, CmdSaveImmediate})); err != nil {
+		t.Fatal(err)
+	}
+	if len(screen.savedScreens) != 1 {
+		t.Fatal("save request did not retain state")
+	}
+	if err := screen.Disconnect(); err != nil {
+		t.Fatal(err)
+	}
+	if len(screen.savedScreens) != 0 || len(screen.pendingSave) != 0 || screen.saveSequence != 0 {
+		t.Fatal("disconnect retained save state")
+	}
+}
+
+func TestRestoreScreenRestoresSnapshotWithoutInvitation(t *testing.T) {
+	screen := NewScreen()
+	screen.Row, screen.Col = 24, 80
+	screen.resetBuffer()
+	screen.buffer[0] = 'A'
+	screen.attributes[1] = 0x24
+	screen.address = 3
+	screen.cursor = 4
+	screen.displayed = true
+	screen.readPending = true
+	screen.invited = true
+	screen.readCommand = CmdReadMDT
+	screen.keyboardUnlocked = true
+	screen.messageWaiting = true
+	screen.headerData = []byte{1, 2, 3}
+	screen.inputFields = []Field{{
+		Row: 1, Col: 2, Length: 4, Value: "DATA", Format1: 0x40,
+		inputValue: "DATA", locallyModified: true,
+	}}
+	before := screen.saveSnapshotForTest()
+	if err := screen.Parse5250(screenRecord(t, OPSave, []byte{CmdESC, CmdSaveImmediate})); err != nil {
+		t.Fatal(err)
+	}
+	screen.mu.RLock()
+	token := append([]byte{CmdESC, savedScreenMarker}, screen.savedScreens[0].token[:]...)
+	screen.mu.RUnlock()
+
+	screen.buffer[0] = 'Z'
+	screen.attributes[1] = 0
+	screen.Row, screen.Col = 27, 132
+	screen.resetBuffer()
+	screen.cursor = 99
+	screen.headerData = nil
+	screen.inputFields = nil
+	screen.displayed = false
+	screen.readPending = false
+	screen.invited = false
+	screen.readCommand = 0
+	screen.keyboardUnlocked = false
+	screen.messageWaiting = false
+
+	if err := screen.Parse5250(screenRecord(t, OPRestore, token)); err != nil {
+		t.Fatal(err)
+	}
+	after := screen.saveSnapshotForTest()
+	want := before
+	want.ReadPending = false
+	want.Invited = false
+	want.ReadCommand = 0
+	if !reflect.DeepEqual(after, want) {
+		t.Fatal("restored screen did not match saved state")
+	}
+	if screen.IsReady() {
+		t.Fatal("restore alone marked screen ready")
+	}
+}
+
+func TestRestoreScreenRejectsInvalidTokenAtomically(t *testing.T) {
+	screen := NewScreen()
+	if err := screen.Parse5250(screenRecord(t, OPSave, []byte{CmdESC, CmdSaveImmediate})); err != nil {
+		t.Fatal(err)
+	}
+	screen.buffer[0] = 'Z'
+	before := screen.saveSnapshotForTest()
+	tests := []struct {
+		name  string
+		token []byte
+	}{
+		{"empty", nil},
+		{"short", []byte("short")},
+		{"long", bytes.Repeat([]byte{1}, 19)},
+		{"marker", append([]byte{CmdESC, 0x13}, bytes.Repeat([]byte{1}, 16)...)},
+		{"unknown", append([]byte{CmdESC, savedScreenMarker}, bytes.Repeat([]byte{1}, 16)...)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := screen.Parse5250(screenRecord(t, OPRestore, tt.token))
+			if err == nil || !strings.Contains(err.Error(), "restore 5250 screen") {
+				t.Fatalf("restore = %v, want restore error", err)
+			}
+			if got := screen.saveSnapshotForTest(); !reflect.DeepEqual(got, before) {
+				t.Fatal("failed restore changed screen state")
+			}
+		})
+	}
+}
+
+func TestRestoreThenReadInvitation(t *testing.T) {
+	wire := newLiveFixtureConn()
+	screen := NewScreen()
+	runDone := make(chan error, 1)
+	go func() { runDone <- screen.Run(NewConnection(wire)) }()
+	t.Cleanup(func() {
+		_ = wire.Close()
+		<-runDone
+	})
+	initial := inputScreenRecord(t, OPInvite, CmdReadMDT)
+	wire.push(append(append([]byte(nil), negotiation...), screenRecordWire(t, initial)...))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := screen.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if row, col := screen.Cursor(); row != 1 || col != 2 {
+		t.Fatalf("initial cursor = %d,%d, want 1,2", row, col)
+	}
+
+	saveRequest := screenRecord(t, OPSave, []byte{CmdESC, CmdSaveImmediate})
+	wire.push(screenRecordWire(t, saveRequest))
+	var token []byte
+	deadline := time.After(time.Second)
+	for len(token) == 0 {
+		screen.mu.RLock()
+		if len(screen.savedScreens) != 0 {
+			token = append([]byte{CmdESC, savedScreenMarker}, screen.savedScreens[0].token[:]...)
+		}
+		screen.mu.RUnlock()
+		select {
+		case <-deadline:
+			t.Fatal("save state not created")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	result := make(chan error, 1)
+	go func() { result <- screen.SendAndWait(ctx, AIDF12) }()
+	deadline = time.After(time.Second)
+	for screen.IsReady() {
+		select {
+		case <-deadline:
+			t.Fatal("F12 did not consume invitation")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	outgoing := splitWireRecords(t, wire.written())
+	header, payload, err := DecodeGDS(outgoing[len(outgoing)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if header.OpCode != OPPutGet || len(payload) < 3 ||
+		payload[0] != 1 || payload[1] != 2 || payload[2] != AIDF12 {
+		t.Fatalf("F12 record = %x, want cursor 1,2 and AID F12", payload)
+	}
+	wire.push(screenRecordWire(t, screenRecord(t, OPRestore, token)))
+	time.Sleep(10 * time.Millisecond)
+	if screen.IsReady() {
+		t.Fatal("restore marked screen ready without a read invitation")
+	}
+	wire.push(screenRecordWire(t, inputScreenRecord(t, OPInvite, CmdReadMDT)))
+	if row, col := screen.Cursor(); row != 1 || col != 2 {
+		t.Fatalf("restored cursor = %d,%d, want 1,2", row, col)
+	}
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("read invitation after restore not observed")
+	}
+}
+
+func TestProcessErrorIncludesGDSContext(t *testing.T) {
+	wire := screenWire(t)
+	conn := NewConnection(wire)
+	screen := NewScreen()
+	record := screenRecord(t, OPPutGet, []byte{0xc1, 0xc2})
+	err := screen.processRecord(conn, record, false)
+	if err == nil || !strings.Contains(err.Error(), "GDS Put/Get opcode 0x03") ||
+		!strings.Contains(err.Error(), "flow 0x0000") ||
+		!strings.Contains(err.Error(), "payload 2 bytes") {
+		t.Fatalf("process error = %v", err)
+	}
+	if strings.Contains(err.Error(), "c1c2") {
+		t.Fatal("process error leaked payload")
+	}
+}
+
+func TestParseClearUnitAlternateAndCapturedControls(t *testing.T) {
+	payload := []byte{
+		CmdESC, CmdClearUnitAlternate, 0,
+		CmdESC, CmdWriteDisplay, 0, 0x20,
+		OCSetBufferAddress, 5, 1,
+		OCStartField, 0x40, 0x00, 0x24, 0, 4,
+	}
+	payload = append(payload, displayText(t, "AB  ")...)
+	payload = append(payload, CmdESC, CmdReadMDTAlternate, 0, 0)
+	screen := NewScreen()
+	if err := screen.Parse5250(screenRecord(t, OPPutGet, payload)); err != nil {
+		t.Fatal(err)
+	}
+	rows, cols := screen.Dimensions()
+	if rows != 27 || cols != 132 {
+		t.Fatalf("dimensions = %dx%d, want 27x132", rows, cols)
+	}
+	fields := screen.InputFields()
+	if len(fields) != 1 || fields[0].Row != 5 || fields[0].Col != 2 || fields[0].Length != 4 {
+		t.Fatalf("fields = %+v", fields)
+	}
+	screen.mu.RLock()
+	readCommand := screen.readCommand
+	screen.mu.RUnlock()
+	if readCommand != CmdReadMDTAlternate {
+		t.Fatalf("read command = 0x%02x", readCommand)
+	}
+}
+
+func TestWriteDisplayFieldMutationControl(t *testing.T) {
+	screen := NewScreen()
+	if err := screen.Parse5250(inputScreenRecord(t, OPPutGet, CmdReadMDT)); err != nil {
+		t.Fatal(err)
+	}
+	if err := screen.SetField(1, 2, "USER"); err != nil {
+		t.Fatal(err)
+	}
+	record := screenRecord(t, OPPutGet, []byte{CmdESC, CmdWriteDisplay, 0xa0, 0})
+	if err := screen.Parse5250(record); err != nil {
+		t.Fatal(err)
+	}
+	fields := screen.InputFields()
+	if len(fields) != 1 || fields[0].Value != "    " || fields[0].locallyModified {
+		t.Fatalf("field after null/reset control = %+v", fields)
 	}
 }
 
@@ -252,6 +728,99 @@ func TestDisplayRepeatIncludesEndpointAndWraps(t *testing.T) {
 	}
 }
 
+func TestDisplayEraseToAddress(t *testing.T) {
+	tests := []struct {
+		name           string
+		rows, cols     int
+		startRow       byte
+		startCol       byte
+		endRow, endCol byte
+		want           string
+	}{
+		{"range", 24, 80, 1, 2, 1, 4, "A   GF"},
+		{"to screen end", 24, 80, 24, 78, 24, 80, ""},
+		{"alternate screen", 27, 132, 27, 130, 27, 132, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			screen := NewScreen()
+			payload := []byte{CmdESC}
+			if tt.rows == 27 {
+				payload = append(payload, CmdClearUnitAlternate, 0)
+			} else {
+				payload = append(payload, CmdClearUnit)
+			}
+			payload = append(payload, CmdESC, CmdWriteDisplay, 0, 0,
+				OCSetBufferAddress, 1, 1)
+			payload = append(payload, displayText(t, "ABCDEF")...)
+			payload = append(payload,
+				OCSetBufferAddress, tt.startRow, tt.startCol,
+				OCEraseAddress, tt.endRow, tt.endCol, 2, 0xff,
+			)
+			payload = append(payload, 0xc7)
+			if err := screen.Parse5250(screenRecord(t, OPOutput, payload)); err != nil {
+				t.Fatal(err)
+			}
+			got := screen.ReadRange(1, 1, 6)
+			if tt.name != "range" {
+				selectionStart := (int(tt.startRow)-1)*tt.cols + int(tt.startCol) - 1
+				limit := tt.rows * tt.cols
+				for i := selectionStart; i < limit-1; i++ {
+					row, col := i/tt.cols+1, i%tt.cols+1
+					if value := screen.ReadRange(row, col, 1); value != " " {
+						t.Fatalf("erased position (%d,%d) = %q", row, col, value)
+					}
+				}
+				if got := screen.ReadRange(tt.rows, tt.cols, 1); got != " " {
+					t.Fatalf("last erased position = %q", got)
+				}
+			} else if got != tt.want {
+				t.Fatalf("screen prefix = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDisplayEraseToAddressWrapsNextAddress(t *testing.T) {
+	screen := NewScreen()
+	payload := []byte{
+		CmdESC, CmdClearUnit,
+		CmdESC, CmdWriteDisplay, 0, 0,
+		OCSetBufferAddress, 24, 80,
+		OCEraseAddress, 24, 80, 2, 0xff,
+		0xc1,
+	}
+	if err := screen.Parse5250(screenRecord(t, OPOutput, payload)); err != nil {
+		t.Fatal(err)
+	}
+	if got := screen.ReadRange(1, 1, 1); got != "A" {
+		t.Fatalf("wrapped character = %q, want A", got)
+	}
+}
+
+func TestDisplayEraseToAddressCaptureSequence(t *testing.T) {
+	screen := NewScreen()
+	screenText := []byte{
+		CmdESC, CmdWriteDisplay, 0, 0x20,
+		OCSetBufferAddress, 1, 1,
+	}
+	screenText = append(screenText, displayText(t, "before")...)
+	screenText = append(screenText,
+		OCSetBufferAddress, 1, 2,
+		OCEraseAddress, 27, 132, 2, 0xff,
+		OCSetBufferAddress, 3, 132,
+		OCEraseAddress, 21, 132, 2, 0xff,
+		OCSetBufferAddress, 21, 132,
+		0xc1,
+	)
+	if err := screen.Parse5250(screenRecord(t, OPPutGet, screenText)); err != nil {
+		t.Fatal(err)
+	}
+	if got := screen.ReadRange(21, 132, 1); got != "A" {
+		t.Fatalf("text after erase sequences = %q, want A", got)
+	}
+}
+
 func TestParseDisplayFailureIsAtomic(t *testing.T) {
 	tests := []struct {
 		name string
@@ -270,9 +839,14 @@ func TestParseDisplayFailureIsAtomic(t *testing.T) {
 		{"oversized field", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCStartField, 0x40, 0, 0x20, 0xff, 0xff}, nil},
 		{"overlapping field attributes", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCStartField, 0x40, 0, 0x27, 0x07, 0x7f}, nil},
 		{"unknown order", []byte{CmdESC, CmdWriteDisplay, 0, 0, 0x05}, ErrUnsupported5250Operation},
+		{"truncated erase address", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCEraseAddress, 1}, io.ErrUnexpectedEOF},
+		{"truncated erase selectors", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCEraseAddress, 1, 1, 2}, io.ErrUnexpectedEOF},
+		{"zero erase address", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCEraseAddress, 0, 1, 2, 0xff}, nil},
+		{"backwards erase", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCSetBufferAddress, 2, 1, OCEraseAddress, 1, 1, 2, 0xff}, nil},
+		{"invalid erase length", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCEraseAddress, 1, 1, 1, 0xff}, nil},
+		{"selective erase", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCEraseAddress, 1, 1, 2, 1}, ErrUnsupported5250Operation},
 		{"truncated field control word", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCStartField, 0x40, 0, 0x82}, io.ErrUnexpectedEOF},
 		{"unknown field control word", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCStartField, 0x40, 0, 0x83}, ErrUnsupported5250Operation},
-		{"field mutation control", []byte{CmdESC, CmdWriteDisplay, 0xa0, 0}, ErrUnsupported5250Operation},
 		{"command after read", []byte{CmdESC, CmdReadMDT, 0, 0, CmdESC, CmdClearUnit}, nil},
 	}
 	for _, tt := range tests {
@@ -542,7 +1116,7 @@ func TestReadMDTAddressesFirstDataPosition(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			record, err := EncodeGDS(0, OPPutGet, []byte{cursorRow, cursorCol, AIDEnter, OCSetBufferAddress, tt.dataRow, tt.dataCol, 0xC1})
+			record, err := EncodeGDS(gdsClientFlags, OPPutGet, []byte{cursorRow, cursorCol, AIDEnter, OCSetBufferAddress, tt.dataRow, tt.dataCol, 0xC1})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -599,7 +1173,7 @@ func TestSendRequiresInvitationAndEncodesModifiedFields(t *testing.T) {
 	}
 
 	payload := []byte{1, 2, AIDEnter, OCSetBufferAddress, 1, 2, 0xC1}
-	record, err := EncodeGDS(0, OPPutGet, payload)
+	record, err := EncodeGDS(gdsClientFlags, OPPutGet, payload)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -651,7 +1225,7 @@ func TestSendReadInputIncludesEveryInputFieldWithoutSBA(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	record, err := EncodeGDS(0, OPPutGet, []byte{1, 2, AIDEnter, 0xE7, 0xC2, 0x40})
+	record, err := EncodeGDS(gdsClientFlags, OPPutGet, []byte{1, 2, AIDEnter, 0xE7, 0xC2, 0x40})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -695,7 +1269,7 @@ func TestSendHonorsFunctionKeyFieldDataMask(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	record, err := EncodeGDS(0, OPPutGet, []byte{1, 2, AIDF1})
+	record, err := EncodeGDS(gdsClientFlags, OPPutGet, []byte{1, 2, AIDF1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -755,7 +1329,7 @@ func TestSendAndWaitForInvitation(t *testing.T) {
 			if screen.IsReady() {
 				t.Fatal("send did not consume the invitation")
 			}
-			record, err := EncodeGDS(0, OPPutGet, []byte{tt.row, tt.col, AIDEnter})
+			record, err := EncodeGDS(gdsClientFlags, OPPutGet, []byte{tt.row, tt.col, AIDEnter})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -879,7 +1453,7 @@ func TestSendAndWaitTimeoutAfterSend(t *testing.T) {
 			if screen.IsReady() {
 				t.Fatal("timed-out wait restored consumed invitation")
 			}
-			record, err := EncodeGDS(0, OPPutGet, []byte{1, 2, AIDEnter})
+			record, err := EncodeGDS(gdsClientFlags, OPPutGet, []byte{1, 2, AIDEnter})
 			if err != nil {
 				t.Fatal(err)
 			}

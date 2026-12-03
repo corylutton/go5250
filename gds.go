@@ -21,6 +21,7 @@ import (
 )
 
 const gdsRecordType = 0x12a0
+const gdsClientFlags uint16 = 0x0080
 
 // GDS flow types occupy bytes four and five of the fixed header.
 const (
@@ -118,4 +119,34 @@ func EncodeGDSFlow(flowType uint16, variableHeader, payload []byte) ([]byte, err
 	copy(data[7:headerLen], variableHeader)
 	copy(data[headerLen:], payload)
 	return data, nil
+}
+
+// gdsOpCodeName returns a human-readable name for the given GDS operation code.
+func gdsOpCodeName(opcode byte) string {
+	switch opcode {
+	case OPNone:
+		return "No Operation"
+	case OPInvite:
+		return "Invite"
+	case OPOutput:
+		return "Output"
+	case OPPutGet:
+		return "Put/Get"
+	case OPSave:
+		return "Save Screen"
+	case OPRestore:
+		return "Restore Screen"
+	case OPReadImmediate:
+		return "Read Immediate"
+	case OPReadScreen:
+		return "Read Screen"
+	case OPCancelInvite:
+		return "Cancel Invite"
+	case OPMessageOn:
+		return "Message On"
+	case OPMessageOff:
+		return "Message Off"
+	default:
+		return "Unknown"
+	}
 }

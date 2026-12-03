@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"slices"
+	"strings"
 	"unicode"
 
 	"golang.org/x/text/encoding/charmap"
@@ -46,6 +48,18 @@ func (p *displayParser) parse() error {
 			invited := p.screen.invited
 			p.screen.resetState()
 			p.screen.invited = invited
+		case CmdClearUnitAlternate:
+			parameter, err := p.take(1)
+			if err != nil {
+				return err
+			}
+			if parameter[0] != 0 && parameter[0] != 0x80 {
+				return p.unsupported("clear unit alternate parameter", parameter[0])
+			}
+			p.screen.Row, p.screen.Col = 27, 132
+			invited := p.screen.invited
+			p.screen.resetState()
+			p.screen.invited = invited
 		case CmdWriteDisplay:
 			p.screen.readPending = false
 			p.screen.readCommand = 0
@@ -57,7 +71,7 @@ func (p *displayParser) parse() error {
 			}
 			p.screen.displayed = true
 			p.displayWritten = true
-		case CmdReadMDT, CmdReadInput:
+		case CmdReadMDT, CmdReadMDTAlternate, CmdReadInput:
 			if err := p.controls(); err != nil {
 				return err
 			}
@@ -66,6 +80,10 @@ func (p *displayParser) parse() error {
 			}
 			p.screen.readPending = true
 			p.screen.readCommand = command[1]
+		case CmdWriteStructured:
+			if err := p.writeStructuredField(); err != nil {
+				return err
+			}
 		default:
 			return p.unsupported("command", command[1])
 		}
@@ -73,21 +91,102 @@ func (p *displayParser) parse() error {
 	return nil
 }
 
+// controls parses the two control characters following a 5250 command and applies their effects to the screen state.
 func (p *displayParser) controls() error {
 	cc, err := p.take(2)
 	if err != nil {
 		return err
 	}
-	// Only no field mutation, alarm, and keyboard unlock are supported.
-	if cc[0] != 0 {
+	if cc[0]&^byte(0xe0) != 0 {
 		return p.unsupported("control character 1", cc[0])
 	}
-	if cc[1]&^byte(0x18) != 0 {
+	if cc[1]&0x08 != 0 {
+		p.screen.keyboardUnlocked = true
+	}
+	p.applyFieldControl(cc[0])
+	if cc[1]&^byte(0x7f) != 0 {
 		return p.unsupported("control character 2", cc[1])
+	}
+	switch {
+	case cc[1]&0x01 != 0:
+		p.screen.messageWaiting = true
+	case cc[1]&0x02 != 0:
+		p.screen.messageWaiting = false
 	}
 	return nil
 }
 
+// applyFieldControl applies the effects of the first control character to all input fields on the screen.
+func (p *displayParser) applyFieldControl(cc1 byte) {
+	for i := range p.screen.inputFields {
+		field := &p.screen.inputFields[i]
+		nonBypass := !field.IsBypass()
+		switch cc1 & 0xe0 {
+		case 0x40:
+			if nonBypass {
+				field.locallyModified = false
+			}
+		case 0x60:
+			field.locallyModified = false
+		case 0x80:
+			if nonBypass && field.locallyModified {
+				p.clearFieldValue(field)
+			}
+		case 0xa0:
+			if nonBypass {
+				p.clearFieldValue(field)
+				field.locallyModified = false
+			}
+		case 0xc0:
+			if nonBypass && field.locallyModified {
+				p.clearFieldValue(field)
+			}
+			if nonBypass {
+				field.locallyModified = false
+			}
+		case 0xe0:
+			field.locallyModified = false
+			if nonBypass {
+				p.clearFieldValue(field)
+			}
+		}
+	}
+}
+
+// clearFieldValue clears the input value of the specified field and updates the screen buffer accordingly.
+func (p *displayParser) clearFieldValue(field *Field) {
+	start := (field.Row-1)*p.screen.Col + field.Col - 1
+	for i := start; i < start+field.Length; i++ {
+		p.screen.buffer[i] = ' '
+	}
+	field.inputValue = strings.Repeat(" ", field.Length)
+}
+
+// writeStructuredField parses and processes a 5250 structured field from the input data.
+func (p *displayParser) writeStructuredField() error {
+	length, err := p.take(2)
+	if err != nil {
+		return err
+	}
+	size := int(binary.BigEndian.Uint16(length))
+	if size < 2 {
+		return fmt.Errorf("invalid 5250 structured field length %d", size)
+	}
+	data, err := p.take(size - 2)
+	if err != nil {
+		return err
+	}
+	if len(data) < 2 {
+		return fmt.Errorf("truncated 5250 structured field")
+	}
+	if data[0] == 0xd9 && data[1] == 0x70 {
+		p.screen.queryPending = true
+		return nil
+	}
+	return p.unsupported("structured field class", data[0])
+}
+
+// address calculates the linear buffer address corresponding to the given row and column on the screen.
 func (p *displayParser) address(row, col byte) (int, error) {
 	if row == 0 || col == 0 || int(row) > p.screen.Row || int(col) > p.screen.Col {
 		return 0, fmt.Errorf("invalid 5250 address: row %d, column %d (%dx%d screen)", row, col, p.screen.Row, p.screen.Col)
@@ -95,6 +194,7 @@ func (p *displayParser) address(row, col byte) (int, error) {
 	return (int(row)-1)*p.screen.Col + int(col) - 1, nil
 }
 
+// put writes a single byte to the current screen address, interpreting it as either a display character or an attribute.
 func (p *displayParser) put(b byte) error {
 	s := p.screen
 	text := rune(' ')
@@ -117,6 +217,7 @@ func (p *displayParser) put(b byte) error {
 	return nil
 }
 
+// writeDisplay processes the 5250 display orders and characters, updating the screen buffer accordingly.
 func (p *displayParser) writeDisplay() error {
 	for p.offset < len(p.data) && p.data[p.offset] != CmdESC {
 		order, err := p.take(1)
@@ -158,6 +259,10 @@ func (p *displayParser) writeDisplay() error {
 				return err
 			}
 			p.screen.cursor = cursor
+		case OCEraseAddress:
+			if err := p.eraseToAddress(); err != nil {
+				return err
+			}
 		case OCRepeatAddress:
 			repeat, err := p.take(3)
 			if err != nil {
@@ -171,7 +276,7 @@ func (p *displayParser) writeDisplay() error {
 				return fmt.Errorf("5250 repeat address precedes current address")
 			}
 			count := end - p.screen.address + 1
-			for i := 0; i < count; i++ {
+			for range count {
 				if err := p.put(repeat[2]); err != nil {
 					return err
 				}
@@ -189,6 +294,43 @@ func (p *displayParser) writeDisplay() error {
 	return nil
 }
 
+// eraseToAddress erases the screen content from the current address up to the specified address, applying the given attributes.
+func (p *displayParser) eraseToAddress() error {
+	position, err := p.take(2)
+	if err != nil {
+		return err
+	}
+	end, err := p.address(position[0], position[1])
+	if err != nil {
+		return err
+	}
+	if end < p.screen.address {
+		return fmt.Errorf("5250 erase address precedes current address")
+	}
+	length, err := p.take(1)
+	if err != nil {
+		return err
+	}
+	if length[0] < 2 || length[0] > 5 {
+		return fmt.Errorf("invalid 5250 erase attribute length %d", length[0])
+	}
+	attributes, err := p.take(int(length[0]) - 1)
+	if err != nil {
+		return err
+	}
+	eraseAll := slices.Contains(attributes, 0xff)
+	if !eraseAll {
+		return fmt.Errorf("%w: selective erase attributes", ErrUnsupported5250Operation)
+	}
+	for i := p.screen.address; i <= end; i++ {
+		p.screen.buffer[i] = ' '
+		p.screen.attributes[i] = 0
+	}
+	p.screen.address = (end + 1) % len(p.screen.buffer)
+	return nil
+}
+
+// startField parses and processes a 5250 start field order, setting up the field attributes and input properties on the screen.
 func (p *displayParser) startField() error {
 	first, err := p.take(1)
 	if err != nil {

@@ -26,6 +26,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/text/encoding/charmap"
 )
 
 const (
@@ -94,6 +96,8 @@ type EnvironmentVariable struct {
 // negotiation.
 type ConnectionConfig struct {
 	TerminalType  string
+	DeviceType    string
+	DeviceModel   string
 	Variables     []EnvironmentVariable
 	UserVariables []EnvironmentVariable
 }
@@ -103,6 +107,8 @@ type ConnectionConfig struct {
 func DefaultConnectionConfig() ConnectionConfig {
 	return ConnectionConfig{
 		TerminalType: terminalType,
+		DeviceType:   "3179",
+		DeviceModel:  "2",
 		UserVariables: []EnvironmentVariable{
 			{Name: "DEVNAME"},
 			{Name: "KBDTYPE", Value: "USB"},
@@ -436,9 +442,63 @@ func normalizeConnectionConfig(config ConnectionConfig) ConnectionConfig {
 	if config.TerminalType == "" {
 		config.TerminalType = terminalType
 	}
+	if config.DeviceType == "" {
+		config.DeviceType = "3179"
+	}
+	if config.DeviceModel == "" {
+		config.DeviceModel = "2"
+	}
 	config.Variables = append([]EnvironmentVariable(nil), config.Variables...)
 	config.UserVariables = append([]EnvironmentVariable(nil), config.UserVariables...)
 	return config
+}
+
+// QueryReply builds the 5250 device capability response advertised for this
+// connection.
+func (c *Connection) QueryReply() ([]byte, error) {
+	payload := make([]byte, 71)
+	copy(payload, []byte{
+		0x00, 0x00, 0x88, 0x00, 0x44, 0xd9, 0x70, 0x80,
+		0x06, 0x00, 0x03, 0x02,
+	})
+	payload[29] = 0x01
+	payload[37] = 0x01
+	payload[38] = 0x01
+	payload[42] = 0x70
+	payload[43] = 0x12
+	payload[44] = 0x01
+	payload[45] = 0xf4
+	payload[49] = 0x7b
+	payload[50] = 0x31
+	payload[53] = 0x0f
+	payload[54] = 0xc8
+	deviceType, err := encodeQueryDigits(c.config.DeviceType, 4)
+	if err != nil {
+		return nil, fmt.Errorf("device type: %w", err)
+	}
+	deviceModel, err := encodeQueryDigits(c.config.DeviceModel, 3)
+	if err != nil {
+		return nil, fmt.Errorf("device model: %w", err)
+	}
+	copy(payload[30:37], append(deviceType, deviceModel...))
+	return EncodeGDS(gdsClientFlags, OPPutGet, payload)
+}
+
+func encodeQueryDigits(value string, length int) ([]byte, error) {
+	if len(value) > length {
+		return nil, fmt.Errorf("%q exceeds %d digits", value, length)
+	}
+	for _, r := range value {
+		if r < '0' || r > '9' {
+			return nil, fmt.Errorf("%q is not numeric", value)
+		}
+	}
+	value = strings.Repeat("0", length-len(value)) + value
+	encoded, err := charmap.CodePage037.NewEncoder().Bytes([]byte(value))
+	if err != nil {
+		return nil, fmt.Errorf("encode: %w", err)
+	}
+	return encoded, nil
 }
 
 type environmentRequest struct {
