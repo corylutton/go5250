@@ -66,7 +66,7 @@ func run(cfg config, out io.Writer) (err error) {
 	if err := wire.SetDeadline(deadline); err != nil {
 		return fmt.Errorf("set screen receive deadline: %w", err)
 	}
-	screen := go5250.NewScreen("", 0)
+	screen := go5250.NewScreen()
 	if err := screen.Receive(conn); err != nil {
 		return fmt.Errorf("receive sign-in screen from %s: %w", cfg.address, err)
 	}
