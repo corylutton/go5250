@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -102,11 +103,6 @@ const (
 	OCClearAlternate    = 0x20
 )
 
-// ErrAIDSendNotImplemented is retained for compatibility.
-//
-// Deprecated: Send now handles the supported AID keys.
-var ErrAIDSendNotImplemented = errors.New("5250 AID key sending is not implemented")
-
 var (
 	// ErrScreenNotRunning indicates no active Run or Connect session.
 	ErrScreenNotRunning = errors.New("5250 screen session is not running")
@@ -116,12 +112,8 @@ var (
 
 // Screen represents a 5250 terminal screen.
 type Screen struct {
-	Host       string
-	Port       int
-	Row        int
-	Col        int
-	Fields     []Field
-	Indicators []string
+	Row int
+	Col int
 
 	buffer      []rune
 	attributes  []byte
@@ -146,10 +138,8 @@ type Screen struct {
 }
 
 // NewScreen creates an unconnected screen with 27-by-132 dimensions.
-func NewScreen(host string, port int) *Screen {
+func NewScreen() *Screen {
 	s := &Screen{
-		Host:         host,
-		Port:         port,
 		Row:          27,
 		Col:          132,
 		stateChanged: make(chan struct{}),
@@ -162,8 +152,8 @@ func NewScreen(host string, port int) *Screen {
 
 // Connect opens a plaintext Telnet connection, waits for the initial invited
 // screen, then continues processing host records in the background.
-func (s *Screen) Connect() error {
-	conn, err := Dial(s.Host, s.Port)
+func (s *Screen) Connect(host string, port int) error {
+	conn, err := Dial(host, port)
 	if err != nil {
 		return err
 	}
@@ -470,7 +460,7 @@ func (s *Screen) Send(aidKey byte) error {
 			}
 			payload = append(payload, value...)
 			for i := len(value); i < field.Length; i++ {
-				payload = append(payload, 0x40)
+				payload = append(payload, 0x40) // Pad with EBCDIC space for remaining field length
 			}
 		}
 	}
@@ -498,6 +488,7 @@ func (s *Screen) Send(aidKey byte) error {
 	return nil
 }
 
+// aidSendsFieldData determines if the given AID key sends field data based on the header.
 func aidSendsFieldData(aidKey byte, header []byte) bool {
 	if len(header) < 7 {
 		return true
@@ -505,10 +496,13 @@ func aidSendsFieldData(aidKey byte, header []byte) bool {
 	var slot int
 	switch {
 	case aidKey >= 0x31 && aidKey <= 0x3c:
+		// F1-F12
 		slot = int(aidKey - 0x31)
 	case aidKey >= 0xb1 && aidKey <= 0xbc:
+		// F13-F24
 		slot = 12 + int(aidKey-0xb1)
 	default:
+		// Other AID keys are assumed to send field data
 		return true
 	}
 	headerByte := 6 - slot/8
@@ -571,7 +565,6 @@ func (s *Screen) SetField(row, col int, value string) error {
 		}
 		s.fieldValues[start] = value
 		field.Value = string(s.visibleBuffer()[start : start+field.Length])
-		s.Fields = cloneFields(s.inputFields)
 		s.modified[start] = true
 		return nil
 	}
@@ -615,11 +608,12 @@ func (s *Screen) parse5250Locked(data []byte) error {
 		readPending = false
 		readCommand = 0
 	}
+
+	// Create a new screen state based on the current state and the GDS record.
 	next := &Screen{
 		Row:         s.Row,
 		Col:         s.Col,
 		inputFields: cloneFields(s.inputFields),
-		Indicators:  append([]string(nil), s.Indicators...),
 		buffer:      append([]rune(nil), s.buffer...),
 		attributes:  append([]byte(nil), s.attributes...),
 		headerData:  append([]byte(nil), s.headerData...),
@@ -632,16 +626,16 @@ func (s *Screen) parse5250Locked(data []byte) error {
 		modified:    make(map[int]bool, len(s.modified)),
 		fieldValues: make(map[int]string, len(s.fieldValues)),
 	}
-	for position, modified := range s.modified {
-		next.modified[position] = modified
-	}
-	for position, value := range s.fieldValues {
-		next.fieldValues[position] = value
-	}
+	maps.Copy(next.modified, s.modified)
+	maps.Copy(next.fieldValues, s.fieldValues)
+
+	// Parse the display payload and update the next screen state accordingly.
 	parser := displayParser{screen: next, data: payload}
 	if err := parser.parse(); err != nil {
 		return err
 	}
+
+	// Update the visible buffer and field values based on the parsed display.
 	visible := next.visibleBuffer()
 	for i := range next.inputFields {
 		field := &next.inputFields[i]
@@ -662,8 +656,6 @@ func (s *Screen) parse5250Locked(data []byte) error {
 	s.Row = next.Row
 	s.Col = next.Col
 	s.inputFields = next.inputFields
-	s.Fields = cloneFields(next.inputFields)
-	s.Indicators = next.Indicators
 	s.buffer = next.buffer
 	s.attributes = next.attributes
 	s.headerData = next.headerData
@@ -764,9 +756,7 @@ func (s *Screen) processRecord(conn *Connection, data []byte, activeSession bool
 }
 
 func (s *Screen) resetState() {
-	s.Fields = nil
 	s.inputFields = nil
-	s.Indicators = nil
 	s.headerData = nil
 	s.address = 0
 	s.cursor = 0

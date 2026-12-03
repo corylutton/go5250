@@ -118,7 +118,7 @@ func TestFieldFormatSemantics(t *testing.T) {
 }
 
 func TestParserPreservesFieldControlWordsAndRejectsBypassEntry(t *testing.T) {
-	screen := NewScreen("", 0)
+	screen := NewScreen()
 	payload := []byte{
 		CmdESC, CmdClearUnit,
 		CmdESC, CmdWriteDisplay, 0, 0,
@@ -155,7 +155,7 @@ func TestParserPreservesFieldControlWordsAndRejectsBypassEntry(t *testing.T) {
 }
 
 func TestSetFieldRejectsTransparentFields(t *testing.T) {
-	screen := NewScreen("", 0)
+	screen := NewScreen()
 	payload := []byte{
 		CmdESC, CmdClearUnit,
 		CmdESC, CmdWriteDisplay, 0, 0,

@@ -17,7 +17,7 @@ import (
 func TestParse5250RejectsUnsupportedQuery(t *testing.T) {
 	// RFC 1205 section 4.1: Write Structured Field Query.
 	record := []byte{0x00, 0x11, 0x12, 0xa0, 0, 0, 4, 0, 0, 3, 4, 0xf3, 0, 5, 0xd9, 0x70, 0}
-	screen := NewScreen("localhost", 23)
+	screen := NewScreen()
 	if err := screen.Parse5250(record); !errors.Is(err, ErrUnsupported5250Operation) {
 		t.Fatalf("Parse5250() = %v, want unsupported operation", err)
 	}
@@ -31,7 +31,7 @@ func TestEncodeEBCDICRejectsUnrepresentableText(t *testing.T) {
 }
 
 func TestScreenWriteChecksBounds(t *testing.T) {
-	screen := NewScreen("localhost", 23)
+	screen := NewScreen()
 	if err := screen.Write(28, 132, "AB"); err == nil {
 		t.Fatal("Write unexpectedly accepted data beyond the screen")
 	}
@@ -180,7 +180,7 @@ func TestReceiveSignInScreenAcrossRecords(t *testing.T) {
 	)
 	conn := NewConnection(wire)
 	defer conn.Close()
-	screen := NewScreen("", 0)
+	screen := NewScreen()
 	if err := screen.Receive(conn); err != nil {
 		t.Fatal(err)
 	}
@@ -197,10 +197,11 @@ func TestReceiveSignInScreenAcrossRecords(t *testing.T) {
 		!strings.HasPrefix(lines[4], " Ready") || strings.TrimSpace(lines[3]) != "" {
 		t.Fatalf("unexpected sign-in screen:\n%s", screen.Read())
 	}
-	if len(screen.Fields) != 2 || screen.Fields[0].Row != 3 || screen.Fields[0].Col != 2 ||
-		screen.Fields[1].Row != 4 || screen.Fields[1].Col != 2 ||
-		screen.Fields[0].Length != 10 || screen.Fields[1].Value != strings.Repeat(" ", 8) {
-		t.Fatalf("fields = %+v", screen.Fields)
+	fields := screen.InputFields()
+	if len(fields) != 2 || fields[0].Row != 3 || fields[0].Col != 2 ||
+		fields[1].Row != 4 || fields[1].Col != 2 ||
+		fields[0].Length != 10 || fields[1].Value != strings.Repeat(" ", 8) {
+		t.Fatalf("fields = %+v", fields)
 	}
 	if wire.input.Len() != 0 {
 		t.Fatal("Receive returned before the invitation record")
@@ -211,7 +212,7 @@ func TestReceiveSignInScreenAcrossRecords(t *testing.T) {
 }
 
 func TestDisplayRepeatIncludesEndpointAndWraps(t *testing.T) {
-	screen := NewScreen("", 0)
+	screen := NewScreen()
 	payload := []byte{CmdESC, CmdClearUnit, CmdESC, CmdWriteDisplay, 0, 0,
 		OCSetBufferAddress, 24, 79, OCRepeatAddress, 24, 80, 0xc1, 0xc2}
 	if err := screen.Parse5250(screenRecord(t, OPOutput, payload)); err != nil {
@@ -250,19 +251,19 @@ func TestParseDisplayFailureIsAtomic(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			screen := NewScreen("", 0)
+			screen := NewScreen()
 			initial := []byte{CmdESC, CmdClearUnit, CmdESC, CmdWriteDisplay, 0, 0,
 				OCStartField, 0x40, 0, 0x24, 0, 3, 0xc1}
 			if err := screen.Parse5250(screenRecord(t, OPOutput, initial)); err != nil {
 				t.Fatal(err)
 			}
-			before, fields := screen.Read(), append([]Field(nil), screen.Fields...)
+			before, fields := screen.Read(), append([]Field(nil), screen.InputFields()...)
 			payload := append([]byte{CmdESC, CmdClearUnit}, tt.data...)
 			err := screen.Parse5250(screenRecord(t, OPPutGet, payload))
 			if err == nil || (tt.want != nil && !errors.Is(err, tt.want)) {
 				t.Fatalf("Parse5250() = %v, want %v", err, tt.want)
 			}
-			if screen.Read() != before || !reflect.DeepEqual(screen.Fields, fields) {
+			if screen.Read() != before || !reflect.DeepEqual(screen.InputFields(), fields) {
 				t.Fatal("failed record changed the screen")
 			}
 		})
@@ -282,7 +283,7 @@ func TestReceiveRequiresFreshDisplayAndReadInvitation(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			screen := NewScreen("", 0)
+			screen := NewScreen()
 			if err := screen.Parse5250(screenRecord(t, OPOutput, display)); err != nil {
 				t.Fatal(err)
 			}
@@ -325,7 +326,7 @@ func TestReceiveDeadlineBeforeReadInvitation(t *testing.T) {
 		_, err := io.Copy(server, stream)
 		writeDone <- err
 	}()
-	screen := NewScreen("", 0)
+	screen := NewScreen()
 	if err := screen.Receive(conn); !errors.Is(err, os.ErrDeadlineExceeded) {
 		t.Fatalf("Receive() = %v, want deadline error, not partial-screen success", err)
 	}
@@ -355,7 +356,7 @@ func inputScreenRecord(t *testing.T, opcode byte, readCommand byte) []byte {
 }
 
 func TestSetFieldOnlyUpdatesParsedInputFields(t *testing.T) {
-	screen := NewScreen("", 0)
+	screen := NewScreen()
 	if err := screen.Parse5250(inputScreenRecord(t, OPPutGet, CmdReadMDT)); err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +390,7 @@ func TestSendRequiresInvitationAndEncodesModifiedFields(t *testing.T) {
 	if _, err := conn.ReadRecord(); err != nil {
 		t.Fatal(err)
 	}
-	screen := NewScreen("", 0)
+	screen := NewScreen()
 	if err := screen.start(conn); err != nil {
 		t.Fatal(err)
 	}
@@ -459,7 +460,7 @@ func TestSendReadInputIncludesEveryInputFieldWithoutSBA(t *testing.T) {
 	if _, err := conn.ReadRecord(); err != nil {
 		t.Fatal(err)
 	}
-	screen := NewScreen("", 0)
+	screen := NewScreen()
 	if err := screen.start(conn); err != nil {
 		t.Fatal(err)
 	}
@@ -472,8 +473,10 @@ func TestSendReadInputIncludesEveryInputFieldWithoutSBA(t *testing.T) {
 	if err := screen.SetField(1, 2, "X"); err != nil {
 		t.Fatal(err)
 	}
-	screen.Fields[0].Row = 2
-	screen.Fields = append(screen.Fields, Field{Row: 3, Col: 1, Length: 1})
+
+	fields := screen.InputFields()
+	fields[0].Row = 2
+	fields = append(fields, Field{Row: 3, Col: 1, Length: 1})
 	if err := screen.Send(AIDKeys["ENTER"]); err != nil {
 		t.Fatal(err)
 	}
@@ -505,7 +508,7 @@ func TestSendHonorsFunctionKeyFieldDataMask(t *testing.T) {
 	if _, err := conn.ReadRecord(); err != nil {
 		t.Fatal(err)
 	}
-	screen := NewScreen("", 0)
+	screen := NewScreen()
 	if err := screen.start(conn); err != nil {
 		t.Fatal(err)
 	}
@@ -536,7 +539,7 @@ func TestSendHonorsFunctionKeyFieldDataMask(t *testing.T) {
 func TestRunTracksCancelInviteAndReinvitation(t *testing.T) {
 	wire := newLiveFixtureConn()
 	conn := NewConnection(wire)
-	screen := NewScreen("", 0)
+	screen := NewScreen()
 	done := make(chan error, 1)
 	go func() { done <- screen.Run(conn) }()
 
