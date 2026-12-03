@@ -680,6 +680,191 @@ func TestSendHonorsFunctionKeyFieldDataMask(t *testing.T) {
 	_ = screen.Disconnect()
 }
 
+func TestSendAndWaitForInvitation(t *testing.T) {
+	tests := []struct {
+		name string
+		send func(context.Context, *Screen) error
+		row  byte
+		col  byte
+	}{
+		{"SendAndWait", func(ctx context.Context, s *Screen) error {
+			return s.SendAndWait(ctx, AIDEnter)
+		}, 1, 2},
+		{"SendAtAndWait", func(ctx context.Context, s *Screen) error {
+			return s.SendAtAndWait(ctx, 3, 7, AIDEnter)
+		}, 3, 7},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wire := newLiveFixtureConn()
+			screen := NewScreen()
+			runDone := make(chan error, 1)
+			go func() { runDone <- screen.Run(NewConnection(wire)) }()
+			t.Cleanup(func() {
+				_ = wire.Close()
+				<-runDone
+			})
+			wire.push(append(append([]byte(nil), negotiation...), screenRecordWire(t, inputScreenRecord(t, OPInvite, CmdReadMDT))...))
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := screen.WaitReady(ctx); err != nil {
+				t.Fatal(err)
+			}
+
+			screen.mu.RLock()
+			changed := screen.stateChanged
+			screen.mu.RUnlock()
+			result := make(chan error, 1)
+			go func() { result <- tt.send(ctx, screen) }()
+			select {
+			case <-changed:
+			case <-ctx.Done():
+				t.Fatal("send did not complete")
+			}
+			select {
+			case err := <-result:
+				t.Fatalf("send returned before another invitation: %v", err)
+			default:
+			}
+			if screen.IsReady() {
+				t.Fatal("send did not consume the invitation")
+			}
+			record, err := EncodeGDS(0, OPPutGet, []byte{tt.row, tt.col, AIDEnter})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := append(append([]byte(nil), negotiationResponse...), screenRecordWire(t, record)...)
+			if got := wire.written(); !bytes.Equal(got, want) {
+				t.Fatalf("outgoing bytes = %x, want %x", got, want)
+			}
+			wire.push(screenRecordWire(t, screenRecord(t, OPInvite, []byte{CmdESC, CmdReadMDT, 0, 0})))
+			select {
+			case err := <-result:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-ctx.Done():
+				t.Fatal("send did not return after invitation")
+			}
+		})
+	}
+}
+
+func TestSendAndWaitContextAndSendErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		send func(context.Context, *Screen) error
+	}{
+		{"SendAndWait", func(ctx context.Context, s *Screen) error {
+			return s.SendAndWait(ctx, AIDEnter)
+		}},
+		{"SendAtAndWait", func(ctx context.Context, s *Screen) error {
+			return s.SendAtAndWait(ctx, 1, 2, AIDEnter)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			screen := NewScreen()
+			if err := tt.send(nil, screen); err == nil {
+				t.Fatal("nil context unexpectedly accepted")
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if err := tt.send(ctx, screen); !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled context = %v, want context.Canceled", err)
+			}
+			if err := tt.send(context.Background(), screen); !errors.Is(err, ErrScreenNotRunning) {
+				t.Fatalf("send on inactive screen = %v, want ErrScreenNotRunning", err)
+			}
+
+			wire := newLiveFixtureConn()
+			runDone := make(chan error, 1)
+			go func() { runDone <- screen.Run(NewConnection(wire)) }()
+			t.Cleanup(func() {
+				_ = wire.Close()
+				<-runDone
+			})
+			wire.push(append(append([]byte(nil), negotiation...), screenRecordWire(t, inputScreenRecord(t, OPInvite, CmdReadMDT))...))
+			readyCtx, readyCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer readyCancel()
+			if err := screen.WaitReady(readyCtx); err != nil {
+				t.Fatal(err)
+			}
+			screen.mu.RLock()
+			changed := screen.stateChanged
+			screen.mu.RUnlock()
+			waitCtx, waitCancel := context.WithCancel(context.Background())
+			defer waitCancel()
+			result := make(chan error, 1)
+			go func() { result <- tt.send(waitCtx, screen) }()
+			select {
+			case <-changed:
+			case <-readyCtx.Done():
+				t.Fatal("send did not complete")
+			}
+			waitCancel()
+			select {
+			case err := <-result:
+				if !errors.Is(err, context.Canceled) {
+					t.Fatalf("wait = %v, want context.Canceled", err)
+				}
+			case <-readyCtx.Done():
+				t.Fatal("send did not return after cancellation")
+			}
+			if screen.IsReady() {
+				t.Fatal("cancellation restored consumed invitation")
+			}
+		})
+	}
+}
+
+func TestSendAndWaitTimeoutAfterSend(t *testing.T) {
+	tests := []struct {
+		name string
+		send func(context.Context, *Screen) error
+	}{
+		{"SendAndWait", func(ctx context.Context, s *Screen) error {
+			return s.SendAndWait(ctx, AIDEnter)
+		}},
+		{"SendAtAndWait", func(ctx context.Context, s *Screen) error {
+			return s.SendAtAndWait(ctx, 1, 2, AIDEnter)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wire := screenWire(t, screenRecord(t, OPNone, nil))
+			conn := NewConnection(wire)
+			if _, err := conn.ReadRecord(); err != nil {
+				t.Fatal(err)
+			}
+			screen := NewScreen()
+			if err := screen.start(conn); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = screen.Disconnect() })
+			if err := screen.Parse5250(inputScreenRecord(t, OPInvite, CmdReadMDT)); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+			defer cancel()
+			if err := tt.send(ctx, screen); !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("wait = %v, want context.DeadlineExceeded", err)
+			}
+			if screen.IsReady() {
+				t.Fatal("timed-out wait restored consumed invitation")
+			}
+			record, err := EncodeGDS(0, OPPutGet, []byte{1, 2, AIDEnter})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := append(append([]byte(nil), negotiationResponse...), screenRecordWire(t, record)...)
+			if got := wire.output.Bytes(); !bytes.Equal(got, want) {
+				t.Fatalf("outgoing bytes = %x, want %x", got, want)
+			}
+		})
+	}
+}
+
 func TestRunTracksCancelInviteAndReinvitation(t *testing.T) {
 	wire := newLiveFixtureConn()
 	conn := NewConnection(wire)

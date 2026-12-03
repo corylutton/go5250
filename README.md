@@ -82,6 +82,11 @@ and other `AID` constants to identify keys. It fails unless the session is activ
 the host has invited the workstation. Its cursor address comes from the
 Insert/Move Cursor order, defaulting to row 1, column 1 if neither was sent.
 `Screen.SendAt(row, col, aid)` sets the 1-based cursor position before sending.
+`Screen.SendAndWait(ctx, aid)` and `Screen.SendAtAndWait(ctx, row, col, aid)`
+send and then wait for the next read invitation. The context bounds the wait,
+not the send; cancellation or timeout does not undo a successful send. A new
+invitation does not guarantee a changed screen or application-level success.
+Serialize send/wait/edit sequences when sharing a screen across goroutines.
 Read MDT responses identify each modified field by its first data position,
 not the preceding display-attribute position.
 Function-key data masks in Start of Header are honored for F1 through F24.

@@ -406,6 +406,36 @@ func (s *Screen) SendAt(row, col int, aidKey byte) error {
 	return s.sendLocked(aidKey)
 }
 
+// SendAndWait sends an AID and waits for the next host read invitation.
+// The context bounds the wait, not the send; cancellation does not undo a send.
+func (s *Screen) SendAndWait(ctx context.Context, aidKey byte) error {
+	if ctx == nil {
+		return errors.New("5250 readiness context is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.Send(aidKey); err != nil {
+		return err
+	}
+	return s.WaitReady(ctx)
+}
+
+// SendAtAndWait positions the cursor, sends an AID, and waits for the next
+// host read invitation. The context bounds the wait, not the send.
+func (s *Screen) SendAtAndWait(ctx context.Context, row, col int, aidKey byte) error {
+	if ctx == nil {
+		return errors.New("5250 readiness context is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.SendAt(row, col, aidKey); err != nil {
+		return err
+	}
+	return s.WaitReady(ctx)
+}
+
 // sendLocked transmits the AID key and input-field data for the current host read
 // invitation. Only input fields parsed from the current display are sent.
 // The cursor address comes from the screen's Insert/Move Cursor order, or
@@ -416,9 +446,6 @@ func (s *Screen) sendLocked(aidKey byte) error {
 	if !validAIDKey(aidKey) {
 		return fmt.Errorf("unknown 5250 AID key 0x%02x", aidKey)
 	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if !s.running || s.connection == nil {
 		return ErrScreenNotRunning
 	}
@@ -432,7 +459,9 @@ func (s *Screen) sendLocked(aidKey byte) error {
 	if s.cursor < 0 || s.cursor >= len(s.buffer) {
 		return fmt.Errorf("5250 cursor address %d is out of bounds", s.cursor)
 	}
+	// Construct the payload starting with the row, col, and AID key
 	payload := []byte{byte(s.cursor/s.Col + 1), byte(s.cursor%s.Col + 1), aidKey}
+	// These should be SBA (Set Buffer Address) sequences for each modified field if this aid key sends field data
 	if aidSendsFieldData(aidKey, s.headerData) {
 		for _, field := range s.inputFields {
 			if field.Row < 1 || field.Col < 1 || field.Row > s.Row || field.Col > s.Col {
@@ -458,14 +487,9 @@ func (s *Screen) sendLocked(aidKey byte) error {
 				return fmt.Errorf("input field at row %d column %d exceeds %d bytes", field.Row, field.Col, field.Length)
 			}
 			if s.readCommand == CmdReadMDT {
-				attribute := (position - 1 + len(s.buffer)) % len(s.buffer)
-				payload = append(payload, OCSetBufferAddress, byte(attribute/s.Col+1), byte(attribute%s.Col+1))
+				payload = append(payload, OCSetBufferAddress, byte(field.Row), byte(field.Col))
 			}
 			payload = append(payload, value...)
-
-			for i := len(value); i < field.Length; i++ {
-				payload = append(payload, 0x40) // Pad with EBCDIC space for remaining field length
-			}
 		}
 	}
 	record, err := EncodeGDS(0, OPPutGet, payload)
