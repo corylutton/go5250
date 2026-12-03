@@ -10,11 +10,12 @@ import (
 )
 
 // Command layouts follow IBM 5494 Functions Reference, SC30-3533, chapter 15.
-// This receive-only subset intentionally rejects commands it cannot render.
+// This limited subset intentionally rejects commands it cannot render.
 type displayParser struct {
-	screen *Screen
-	data   []byte
-	offset int
+	screen         *Screen
+	data           []byte
+	offset         int
+	displayWritten bool
 }
 
 func (p *displayParser) take(n int) ([]byte, error) {
@@ -43,10 +44,11 @@ func (p *displayParser) parse() error {
 		case CmdClearUnit:
 			p.screen.Row, p.screen.Col = 24, 80
 			invited := p.screen.invited
-			p.screen.reset()
+			p.screen.resetState()
 			p.screen.invited = invited
 		case CmdWriteDisplay:
 			p.screen.readPending = false
+			p.screen.readCommand = 0
 			if err := p.controls(); err != nil {
 				return err
 			}
@@ -54,6 +56,7 @@ func (p *displayParser) parse() error {
 				return err
 			}
 			p.screen.displayed = true
+			p.displayWritten = true
 		case CmdReadMDT, CmdReadInput:
 			if err := p.controls(); err != nil {
 				return err
@@ -62,6 +65,7 @@ func (p *displayParser) parse() error {
 				return fmt.Errorf("5250 read command must end the record")
 			}
 			p.screen.readPending = true
+			p.screen.readCommand = command[1]
 		default:
 			return p.unsupported("command", command[1])
 		}
@@ -128,10 +132,14 @@ func (p *displayParser) writeDisplay() error {
 			if length[0] > 7 {
 				return fmt.Errorf("invalid 5250 header length %d", length[0])
 			}
-			if _, err := p.take(int(length[0])); err != nil {
+			header, err := p.take(int(length[0]))
+			if err != nil {
 				return err
 			}
-			p.screen.Fields = nil
+			p.screen.headerData = append([]byte(nil), header...)
+			p.screen.inputFields = nil
+			p.screen.modified = make(map[int]bool)
+			p.screen.fieldValues = make(map[int]string)
 		case OCSetBufferAddress:
 			position, err := p.take(2)
 			if err != nil {
@@ -142,6 +150,16 @@ func (p *displayParser) writeDisplay() error {
 				return err
 			}
 			p.screen.address = address
+		case OCInsertCursor, OCMoveCursor:
+			position, err := p.take(2)
+			if err != nil {
+				return err
+			}
+			cursor, err := p.address(position[0], position[1])
+			if err != nil {
+				return err
+			}
+			p.screen.cursor = cursor
 		case OCRepeatAddress:
 			repeat, err := p.take(3)
 			if err != nil {
@@ -212,22 +230,22 @@ func (p *displayParser) startField() error {
 		return nil
 	}
 	field := Field{
-		Row: start / p.screen.Col, Col: start % p.screen.Col,
+		Row: start/p.screen.Col + 1, Col: start%p.screen.Col + 1,
 		Format1: format1, Format2: format2, Attrib: attribute, Length: length,
 	}
 	replaced := false
-	for i, existing := range p.screen.Fields {
+	for i, existing := range p.screen.inputFields {
 		if existing.Row == field.Row && existing.Col == field.Col {
-			p.screen.Fields[i] = field
+			p.screen.inputFields[i] = field
 			replaced = true
 			break
 		}
 	}
 	if !replaced {
-		if len(p.screen.Fields) >= 256 {
+		if len(p.screen.inputFields) >= 256 {
 			return fmt.Errorf("5250 screen exceeds 256 input fields")
 		}
-		p.screen.Fields = append(p.screen.Fields, field)
+		p.screen.inputFields = append(p.screen.inputFields, field)
 	}
 	// Input fields have a normal attribute immediately after their data.
 	end := (start + length) % len(p.screen.buffer)

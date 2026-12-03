@@ -15,10 +15,12 @@
 package go5250
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"golang.org/x/text/encoding/charmap"
 )
@@ -100,7 +102,17 @@ const (
 	OCClearAlternate    = 0x20
 )
 
+// ErrAIDSendNotImplemented is retained for compatibility.
+//
+// Deprecated: Send now handles the supported AID keys.
 var ErrAIDSendNotImplemented = errors.New("5250 AID key sending is not implemented")
+
+var (
+	// ErrScreenNotRunning indicates no active Run or Connect session.
+	ErrScreenNotRunning = errors.New("5250 screen session is not running")
+	// ErrHostNotInvited indicates the host has not granted a current read invitation.
+	ErrHostNotInvited = errors.New("5250 host has not invited the workstation")
+)
 
 // Screen represents a 5250 terminal screen.
 type Screen struct {
@@ -113,36 +125,62 @@ type Screen struct {
 
 	buffer      []rune
 	attributes  []byte
+	headerData  []byte
 	address     int
+	cursor      int
 	displayed   bool
 	readPending bool
 	invited     bool
-	connection  *Connection
+	readCommand byte
+
+	inputFields  []Field
+	mu           sync.RWMutex
+	connection   *Connection
+	running      bool
+	receiving    bool
+	runErr       error
+	runDone      chan error
+	stateChanged chan struct{}
+	modified     map[int]bool
+	fieldValues  map[int]string
 }
 
 // NewScreen creates an unconnected screen with 27-by-132 dimensions.
 func NewScreen(host string, port int) *Screen {
-	s := &Screen{Host: host, Port: port, Row: 27, Col: 132}
-	s.reset()
+	s := &Screen{
+		Host:         host,
+		Port:         port,
+		Row:          27,
+		Col:          132,
+		stateChanged: make(chan struct{}),
+		modified:     make(map[int]bool),
+		fieldValues:  make(map[int]string),
+	}
+	s.resetState()
 	return s
 }
 
-// Connect opens a plaintext Telnet connection and receives a complete screen.
-// Only the documented sign-in display subset is supported.
+// Connect opens a plaintext Telnet connection, waits for the initial invited
+// screen, then continues processing host records in the background.
 func (s *Screen) Connect() error {
-	if s.connection != nil {
-		return errors.New("5250 screen is already connected")
-	}
 	conn, err := Dial(s.Host, s.Port)
 	if err != nil {
 		return err
 	}
-	s.connection = conn
-	s.reset()
-	if err := s.Receive(conn); err != nil {
+	if err := s.start(conn); err != nil {
 		_ = conn.Close()
-		s.connection = nil
-		s.reset()
+		return err
+	}
+	s.mu.RLock()
+	done := s.runDone
+	s.mu.RUnlock()
+	go func() {
+		err := s.runLoop(conn)
+		done <- err
+		close(done)
+	}()
+	if err := s.waitReadyFor(context.Background(), true, conn); err != nil {
+		_ = s.disconnect(conn)
 		return err
 	}
 	return nil
@@ -150,17 +188,195 @@ func (s *Screen) Connect() error {
 
 // Disconnect closes the connection and clears the local screen state.
 func (s *Screen) Disconnect() error {
-	var err error
-	if s.connection != nil {
-		err = s.connection.Close()
-		s.connection = nil
+	return s.disconnect(nil)
+}
+
+func (s *Screen) disconnect(expected *Connection) error {
+	s.mu.Lock()
+	conn := s.connection
+	if expected != nil && conn != nil && conn != expected {
+		s.mu.Unlock()
+		return nil
 	}
-	s.reset()
+	if conn == nil {
+		s.running = false
+		s.runErr = nil
+		s.resetState()
+		s.signalStateLocked()
+		s.mu.Unlock()
+		return nil
+	}
+	s.connection = nil
+	s.running = false
+	s.runErr = nil
+	s.resetState()
+	s.signalStateLocked()
+	s.mu.Unlock()
+	return conn.Close()
+}
+
+// Run continuously processes records from conn until the session ends. It
+// takes ownership of conn; Disconnect closes it. Call Run in a goroutine when
+// the caller also needs to use Send or WaitReady.
+func (s *Screen) Run(conn *Connection) error {
+	if err := s.start(conn); err != nil {
+		return err
+	}
+	s.mu.RLock()
+	done := s.runDone
+	s.mu.RUnlock()
+	err := s.runLoop(conn)
+	done <- err
+	close(done)
 	return err
+}
+
+// Done returns a channel that receives the terminal error when the current
+// Run or Connect session ends. It is nil until a session has been started.
+func (s *Screen) Done() <-chan error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.runDone
+}
+
+// IsReady reports whether the active session has an unconsumed host read
+// invitation. It does not guarantee that the remote host is still reachable.
+func (s *Screen) IsReady() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.running && s.connection != nil && s.invited && s.readPending
+}
+
+// InputFields returns a copy of the parsed input fields, safe to inspect while
+// Run or Connect is processing host records.
+func (s *Screen) InputFields() []Field {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]Field(nil), s.inputFields...)
+}
+
+// Dimensions returns the current screen row and column counts.
+func (s *Screen) Dimensions() (rows, columns int) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.Row, s.Col
+}
+
+// WaitReady waits until the active session receives a host read invitation.
+// The invitation may be revoked by a subsequent Cancel Invite record.
+func (s *Screen) WaitReady(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("5250 readiness context is nil")
+	}
+	return s.waitReady(ctx, false)
+}
+
+func (s *Screen) waitReady(ctx context.Context, initialScreen bool) error {
+	return s.waitReadyFor(ctx, initialScreen, nil)
+}
+
+func (s *Screen) waitReadyFor(ctx context.Context, initialScreen bool, expected *Connection) error {
+	for {
+		s.mu.RLock()
+		if expected != nil && s.connection != expected {
+			err := s.runErr
+			s.mu.RUnlock()
+			if err != nil {
+				return fmt.Errorf("5250 session ended before becoming ready: %w", err)
+			}
+			return ErrScreenNotRunning
+		}
+		ready := s.running && s.connection != nil && s.invited && s.readPending
+		if initialScreen {
+			ready = ready && s.displayed
+		}
+		if ready {
+			s.mu.RUnlock()
+			return nil
+		}
+		if !s.running {
+			err := s.runErr
+			if err != nil {
+				s.mu.RUnlock()
+				return fmt.Errorf("5250 session ended before becoming ready: %w", err)
+			}
+			changed := s.stateChanged
+			s.mu.RUnlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-changed:
+			}
+			continue
+		}
+		changed := s.stateChanged
+		s.mu.RUnlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-changed:
+		}
+	}
+}
+
+func (s *Screen) start(conn *Connection) error {
+	if conn == nil {
+		return errConnectionClosed
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.running || s.receiving || s.connection != nil {
+		return errors.New("5250 screen is already connected")
+	}
+	s.resetState()
+	s.connection = conn
+	s.running = true
+	s.runErr = nil
+	s.runDone = make(chan error, 1)
+	s.signalStateLocked()
+	return nil
+}
+
+func (s *Screen) runLoop(conn *Connection) error {
+	var runErr error
+	for {
+		data, err := conn.ReadRecord()
+		if err != nil {
+			runErr = fmt.Errorf("read 5250 screen: %w", err)
+			break
+		}
+		if err := s.processRecord(conn, data, true); err != nil {
+			runErr = fmt.Errorf("process 5250 screen: %w", err)
+			break
+		}
+	}
+	if runErr != nil {
+		_ = conn.Close()
+	}
+	s.mu.Lock()
+	if s.connection == conn {
+		s.connection = nil
+		s.running = false
+		s.invited = false
+		s.readPending = false
+		s.readCommand = 0
+		if s.runErr == nil {
+			s.runErr = runErr
+		} else {
+			runErr = s.runErr
+		}
+		s.signalStateLocked()
+	} else if s.runErr != nil {
+		runErr = s.runErr
+	}
+	s.mu.Unlock()
+	return runErr
 }
 
 // Read returns the entire screen as rows separated by newlines.
 func (s *Screen) Read() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	text := s.visibleBuffer()
 	var out strings.Builder
 	for row := 0; row < s.Row; row++ {
@@ -171,13 +387,15 @@ func (s *Screen) Read() string {
 	return out.String()
 }
 
-// ReadRange returns length characters starting at the zero-based screen
-// position row, col.
+// ReadRange returns length characters starting at the 1-based screen position
+// row, col.
 func (s *Screen) ReadRange(row, col, length int) string {
-	if row < 0 || col < 0 || length <= 0 || row >= s.Row || col >= s.Col {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if row < 1 || col < 1 || length <= 0 || row > s.Row || col > s.Col {
 		return ""
 	}
-	start := row*s.Col + col
+	start := (row-1)*s.Col + col - 1
 	end := start + length
 	if end < start || end > len(s.buffer) {
 		end = len(s.buffer)
@@ -185,22 +403,124 @@ func (s *Screen) ReadRange(row, col, length int) string {
 	return string(s.visibleBuffer()[start:end])
 }
 
-// Send reports that AID transmission is not yet implemented.
+// Send transmits the AID key and input-field data for the current host read
+// invitation. Only input fields parsed from the current display are sent.
+// The cursor address comes from the screen's Insert/Move Cursor order, or
+// defaults to row 1, column 1. Function-key data masks in Start of Header are
+// honored for F1 through F24.
 func (s *Screen) Send(aidKey byte) error {
+	known := false
 	for _, key := range AIDKeys {
 		if key == aidKey {
-			return ErrAIDSendNotImplemented
+			known = true
+			break
 		}
 	}
-	return fmt.Errorf("unknown 5250 AID key 0x%02x", aidKey)
+	if !known {
+		return fmt.Errorf("unknown 5250 AID key 0x%02x", aidKey)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.running || s.connection == nil {
+		return ErrScreenNotRunning
+	}
+	if !s.invited || !s.readPending {
+		return ErrHostNotInvited
+	}
+	if s.readCommand != CmdReadMDT && s.readCommand != CmdReadInput {
+		return fmt.Errorf("%w: read command 0x%02x", ErrUnsupported5250Operation, s.readCommand)
+	}
+
+	if s.cursor < 0 || s.cursor >= len(s.buffer) {
+		return fmt.Errorf("5250 cursor address %d is out of bounds", s.cursor)
+	}
+	payload := []byte{byte(s.cursor/s.Col + 1), byte(s.cursor%s.Col + 1), aidKey}
+	if aidSendsFieldData(aidKey, s.headerData) {
+		for _, field := range s.inputFields {
+			if field.Row < 1 || field.Col < 1 || field.Row > s.Row || field.Col > s.Col {
+				return fmt.Errorf("input field at row %d column %d has invalid bounds", field.Row, field.Col)
+			}
+			position := (field.Row-1)*s.Col + field.Col - 1
+			if field.Length <= 0 || position < 0 || position >= len(s.buffer) ||
+				field.Length > len(s.buffer)-position {
+				return fmt.Errorf("input field at row %d column %d has invalid bounds", field.Row, field.Col)
+			}
+			if s.readCommand == CmdReadMDT && !s.modified[position] {
+				continue
+			}
+			fieldValue, ok := s.fieldValues[position]
+			if !ok {
+				return fmt.Errorf("input field at row %d column %d has no value", field.Row, field.Col)
+			}
+			value, err := EncodeEBCDIC(fieldValue)
+			if err != nil {
+				return fmt.Errorf("encode input field at row %d column %d: %w", field.Row, field.Col, err)
+			}
+			if len(value) > field.Length {
+				return fmt.Errorf("input field at row %d column %d exceeds %d bytes", field.Row, field.Col, field.Length)
+			}
+			if s.readCommand == CmdReadMDT {
+				attribute := (position - 1 + len(s.buffer)) % len(s.buffer)
+				payload = append(payload, OCSetBufferAddress, byte(attribute/s.Col+1), byte(attribute%s.Col+1))
+			}
+			payload = append(payload, value...)
+			for i := len(value); i < field.Length; i++ {
+				payload = append(payload, 0x40)
+			}
+		}
+	}
+	record, err := EncodeGDS(0, OPPutGet, payload)
+	if err != nil {
+		return err
+	}
+	if err := s.connection.WriteRecord(record); err != nil {
+		conn := s.connection
+		s.connection = nil
+		s.running = false
+		s.invited = false
+		s.readPending = false
+		s.readCommand = 0
+		s.runErr = err
+		s.signalStateLocked()
+		_ = conn.Close()
+		return fmt.Errorf("send 5250 input: %w", err)
+	}
+	s.invited = false
+	s.readPending = false
+	s.readCommand = 0
+	clear(s.modified)
+	s.signalStateLocked()
+	return nil
 }
 
-// Write updates the local screen buffer at a zero-based position.
+func aidSendsFieldData(aidKey byte, header []byte) bool {
+	if len(header) < 7 {
+		return true
+	}
+	var slot int
+	switch {
+	case aidKey >= 0x31 && aidKey <= 0x3c:
+		slot = int(aidKey - 0x31)
+	case aidKey >= 0xb1 && aidKey <= 0xbc:
+		slot = 12 + int(aidKey-0xb1)
+	default:
+		return true
+	}
+	headerByte := 6 - slot/8
+	mask := byte(1 << (slot % 8))
+	return header[headerByte]&mask == 0
+}
+
+// Write updates the local screen buffer at the 1-based screen position row,
+// col.
 func (s *Screen) Write(row, col int, data string) error {
-	if row < 0 || col < 0 || row >= s.Row || col >= s.Col {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if row < 1 || col < 1 || row > s.Row || col > s.Col {
 		return fmt.Errorf("screen position out of range: row %d, column %d", row, col)
 	}
-	start := row*s.Col + col
+	start := (row-1)*s.Col + col - 1
 	text := []rune(data)
 	if start+len(text) > len(s.buffer) {
 		return fmt.Errorf("write extends beyond screen buffer")
@@ -210,9 +530,52 @@ func (s *Screen) Write(row, col int, data string) error {
 	return nil
 }
 
+// SetField updates a parsed input field and marks it modified for the next
+// Read MDT submission. row and col identify the first data position.
+func (s *Screen) SetField(row, col int, value string) error {
+	encoded, err := EncodeEBCDIC(value)
+	if err != nil {
+		return fmt.Errorf("encode input field: %w", err)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.inputFields {
+		field := &s.inputFields[i]
+		if field.Row != row || field.Col != col {
+			continue
+		}
+		if len(encoded) > field.Length {
+			return fmt.Errorf("input field at row %d column %d accepts at most %d bytes", row, col, field.Length)
+		}
+		start := (row-1)*s.Col + col - 1
+		if field.Length <= 0 || start < 0 || start >= len(s.buffer) || field.Length > len(s.buffer)-start {
+			return fmt.Errorf("input field at row %d column %d has invalid bounds", row, col)
+		}
+		text := []rune(value)
+		for i := 0; i < field.Length; i++ {
+			s.buffer[start+i] = ' '
+			if i < len(text) {
+				s.buffer[start+i] = text[i]
+			}
+		}
+		s.fieldValues[start] = value
+		field.Value = string(s.visibleBuffer()[start : start+field.Length])
+		s.Fields = append([]Field(nil), s.inputFields...)
+		s.modified[start] = true
+		return nil
+	}
+	return fmt.Errorf("no input field starts at row %d column %d", row, col)
+}
+
 // Parse5250 applies one unescaped GDS record atomically. It supports the
 // sign-in display subset; other operations return ErrUnsupported5250Operation.
 func (s *Screen) Parse5250(data []byte) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.parse5250Locked(data)
+}
+
+func (s *Screen) parse5250Locked(data []byte) error {
 	gds, payload, err := DecodeGDS(data)
 	if err != nil {
 		return err
@@ -223,23 +586,85 @@ func (s *Screen) Parse5250(data []byte) error {
 	if gds.Flags != 0 {
 		return fmt.Errorf("%w: flags 0x%04x", ErrUnsupported5250Operation, gds.Flags)
 	}
+	if gds.OpCode == OPCancelInvite {
+		if len(payload) != 0 {
+			return fmt.Errorf("cancel invite record must not contain a payload")
+		}
+		s.invited = false
+		s.readPending = false
+		s.readCommand = 0
+		s.signalStateLocked()
+		return nil
+	}
 	if gds.OpCode != OPOutput && gds.OpCode != OPPutGet && gds.OpCode != OPInvite {
 		return fmt.Errorf("%w: opcode 0x%02x", ErrUnsupported5250Operation, gds.OpCode)
 	}
-	next := *s
-	next.buffer = append([]rune(nil), s.buffer...)
-	next.attributes = append([]byte(nil), s.attributes...)
-	next.Fields = append([]Field(nil), s.Fields...)
-	next.invited = gds.OpCode != OPOutput
-	parser := displayParser{screen: &next, data: payload}
+	readPending, readCommand := s.readPending, s.readCommand
+	if gds.OpCode == OPOutput {
+		readPending = false
+		readCommand = 0
+	}
+	next := &Screen{
+		Row:         s.Row,
+		Col:         s.Col,
+		inputFields: append([]Field(nil), s.inputFields...),
+		Indicators:  append([]string(nil), s.Indicators...),
+		buffer:      append([]rune(nil), s.buffer...),
+		attributes:  append([]byte(nil), s.attributes...),
+		headerData:  append([]byte(nil), s.headerData...),
+		address:     s.address,
+		cursor:      s.cursor,
+		displayed:   s.displayed,
+		readPending: readPending,
+		invited:     gds.OpCode == OPInvite || gds.OpCode == OPPutGet,
+		readCommand: readCommand,
+		modified:    make(map[int]bool, len(s.modified)),
+		fieldValues: make(map[int]string, len(s.fieldValues)),
+	}
+	for position, modified := range s.modified {
+		next.modified[position] = modified
+	}
+	for position, value := range s.fieldValues {
+		next.fieldValues[position] = value
+	}
+	parser := displayParser{screen: next, data: payload}
 	if err := parser.parse(); err != nil {
 		return err
 	}
-	for i := range next.Fields {
-		field := &next.Fields[i]
-		field.Value = next.ReadRange(field.Row, field.Col, field.Length)
+	visible := next.visibleBuffer()
+	for i := range next.inputFields {
+		field := &next.inputFields[i]
+		if field.Row < 1 || field.Col < 1 || field.Row > next.Row || field.Col > next.Col {
+			return fmt.Errorf("input field at row %d column %d has invalid bounds", field.Row, field.Col)
+		}
+		position := (field.Row-1)*next.Col + field.Col - 1
+		if field.Length <= 0 || position < 0 || position >= len(next.buffer) ||
+			field.Length > len(next.buffer)-position {
+			return fmt.Errorf("input field at row %d column %d has invalid bounds", field.Row, field.Col)
+		}
+		end := position + field.Length
+		if parser.displayWritten {
+			next.fieldValues[position] = string(next.buffer[position:end])
+		}
+		field.Value = string(visible[position:end])
 	}
-	*s = next
+	s.Row = next.Row
+	s.Col = next.Col
+	s.inputFields = next.inputFields
+	s.Fields = append([]Field(nil), next.inputFields...)
+	s.Indicators = next.Indicators
+	s.buffer = next.buffer
+	s.attributes = next.attributes
+	s.headerData = next.headerData
+	s.address = next.address
+	s.cursor = next.cursor
+	s.displayed = next.displayed
+	s.readPending = next.readPending
+	s.invited = next.invited
+	s.readCommand = next.readCommand
+	s.modified = next.modified
+	s.fieldValues = next.fieldValues
+	s.signalStateLocked()
 	return nil
 }
 
@@ -254,36 +679,102 @@ func EncodeEBCDIC(data string) ([]byte, error) {
 
 // Receive processes records until a display and a host read invitation have
 // been received. It borrows conn; the caller owns its deadline and cleanup.
-// It never sends user input. Unsupported operations and incomplete reads fail.
+// It acknowledges Cancel Invite records but never sends user input. Unsupported
+// operations and incomplete reads fail.
 func (s *Screen) Receive(conn *Connection) error {
 	if conn == nil {
 		return errConnectionClosed
 	}
+	s.mu.Lock()
+	if s.running || s.receiving {
+		s.mu.Unlock()
+		return errors.New("5250 screen session is already reading")
+	}
+	s.receiving = true
 	s.displayed = false
 	s.readPending = false
 	s.invited = false
+	s.readCommand = 0
+	clear(s.modified)
+	s.signalStateLocked()
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.receiving = false
+		s.signalStateLocked()
+		s.mu.Unlock()
+	}()
 	for {
 		data, err := conn.ReadRecord()
 		if err != nil {
 			return fmt.Errorf("read 5250 screen: %w", err)
 		}
-		if err := s.Parse5250(data); err != nil {
-			return fmt.Errorf("parse 5250 screen: %w", err)
+		if err := s.processRecord(conn, data, false); err != nil {
+			return fmt.Errorf("process 5250 screen: %w", err)
 		}
-		if s.displayed && s.readPending && s.invited {
+		s.mu.RLock()
+		complete := s.displayed && s.readPending && s.invited
+		s.mu.RUnlock()
+		if complete {
 			return nil
 		}
 	}
 }
 
-func (s *Screen) reset() {
+func (s *Screen) processRecord(conn *Connection, data []byte, activeSession bool) error {
+	if activeSession {
+		s.mu.Lock()
+		if !s.running || s.connection != conn {
+			s.mu.Unlock()
+			return ErrScreenNotRunning
+		}
+		err := s.parse5250Locked(data)
+		s.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	} else if err := s.Parse5250(data); err != nil {
+		return err
+	}
+	gds, _, err := DecodeGDS(data)
+	if err != nil {
+		return err
+	}
+	if gds.OpCode == OPCancelInvite {
+		response, err := EncodeGDS(0, OPCancelInvite, nil)
+		if err != nil {
+			return err
+		}
+		if err := conn.WriteRecord(response); err != nil {
+			return fmt.Errorf("acknowledge 5250 cancel invite: %w", err)
+		}
+	}
+	return nil
+}
+
+func (s *Screen) resetState() {
 	s.Fields = nil
+	s.inputFields = nil
 	s.Indicators = nil
+	s.headerData = nil
 	s.address = 0
+	s.cursor = 0
 	s.displayed = false
 	s.readPending = false
 	s.invited = false
+	s.readCommand = 0
+	s.modified = make(map[int]bool)
+	s.fieldValues = make(map[int]string)
 	s.resetBuffer()
+}
+
+func (s *Screen) signalStateLocked() {
+	if s.stateChanged == nil {
+		s.stateChanged = make(chan struct{})
+		return
+	}
+	close(s.stateChanged)
+	s.stateChanged = make(chan struct{})
 }
 
 func (s *Screen) resetBuffer() {

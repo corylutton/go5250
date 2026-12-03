@@ -16,7 +16,7 @@ package go5250
 
 import "fmt"
 
-// Field describes a field on the 5250 screen.
+// Field describes a field on the 5250 screen. Row and Col are 1-based.
 type Field struct {
 	Row     int
 	Col     int

@@ -2,8 +2,9 @@
 
 A Go starting point for IBM 5250 over Telnet. The package currently provides
 Telnet option negotiation, bounded record framing, GDS header validation, and a
-limited receive-only display parser verified against PUB400's sign-in screen.
-It does **not** yet provide a working interactive 5250 emulator.
+limited display parser verified against PUB400's sign-in screen, plus an
+invitation-gated input sender for the implemented subset. It is not a
+general-purpose 5250 emulator.
 
 ## PUB400 sign-in screen harness
 
@@ -19,10 +20,10 @@ The host sends the display as part of session startup.
 
 Optional environment variables:
 
-| Variable | Default | Meaning |
-| --- | --- | --- |
-| `PUB400_ADDR` | `pub400.com:992` | TLS server address in `host:port` form |
-| `PUB400_TIMEOUT` | `15s` | Positive Go duration bounding connection, negotiation, and screen reception |
+| Variable         | Default          | Meaning                                                                     |
+| ---------------- | ---------------- | --------------------------------------------------------------------------- |
+| `PUB400_ADDR`    | `pub400.com:992` | TLS server address in `host:port` form                                      |
+| `PUB400_TIMEOUT` | `15s`            | Positive Go duration bounding connection, negotiation, and screen reception |
 
 TCP setup is additionally limited to five seconds. TLS uses the system trust
 store and verifies the hostname; there is no plaintext or insecure-certificate
@@ -47,21 +48,62 @@ session at a time and respect the host's connection limits.
 
 Use `Screen.Receive(conn)` with an existing `Connection`, including one wrapping
 a `tls.Conn` via `NewConnection`. The caller owns the connection, its deadlines,
-and cleanup. `Receive` never sends user input and returns an error unless a fresh
-display and a read invitation are received. `Screen.Read` returns the rendered
-text. `Screen.Connect` uses plaintext Telnet and the same receive path; prefer
-the TLS harness for PUB400.
+and cleanup. `Receive` does not send user input; it returns an error unless a
+fresh display and a read invitation are received, and acknowledges host Cancel
+Invite records as required by RFC 1205.
 
-The implemented startup subset is Clear Unit (24x80), Write Display, Start of
-Header, Set Buffer Address, Repeat to Address, basic Start Field, and terminal
-Read MDT/Read Input commands, carried in Output, Put/Get, and Invite records.
-Text uses IBM code page 037. Input fields support format byte `0x40` without
-field control words. Only zero CC1 and CC2 alarm/unlock bits are accepted.
-Malformed lengths/addresses and unsupported commands fail without committing
-partial record changes.
+For an interactive session, use `Screen.Run(conn)` in a goroutine or
+`Screen.Connect()`; both continuously process host records until the connection
+ends. `Connect` uses plaintext Telnet and waits for the initial screen and
+invitation; prefer a TLS-wrapped connection passed to `Run` for secure sessions.
+`Screen.Done()` reports the terminal session error. `Screen.Disconnect()` closes
+the active connection.
 
-Command references: [RFC 1205](https://www.rfc-editor.org/rfc/rfc1205.html) and
-IBM's [5494 Functions Reference, SC30-3533](https://bitsavers.org/pdf/ibm/5494/).
+`Screen.IsReady()` reports the last observed host invitation, not whether the
+remote system is currently healthy. An invitation is established by a host read
+command and is revoked by Cancel Invite or after a successful `Send`. Use
+`WaitReady(ctx)` to wait for an invitation; if the transport fails, `Done()`
+reports the error and `IsReady()` becomes false. Telnet Binary/EOR/Terminal-Type
+negotiation is a separate lower-level prerequisite enforced by
+`Connection.WriteRecord`; it does not mean the 5250 host has invited input.
+
+`Screen.SetField(row, col, value)` accepts only a parsed input field (the
+coordinates are the field's first data position). The supported input-field
+format is `0x40`, with IBM code page 037 text and no field control words.
+`Screen.Send(aid)` serializes modified fields for Read MDT or all input fields
+for Read Input, then sends the AID. It fails unless the session is active and
+the host has invited the workstation. Its cursor address comes from the
+Insert/Move Cursor order, defaulting to row 1, column 1 if neither was sent.
+Function-key data masks in Start of Header are honored for F1 through F24.
+Use `InputFields()` for a snapshot of field metadata while a session is running.
+`Screen.Write` remains a local screen buffer operation; it does not change input
+fields or send data to the host.
+There is no application-level success acknowledgment for a sent input record;
+the next host record and transport errors determine the outcome.
+
+`Screen.Write` and `Screen.ReadRange` use 1-based row and column positions.
+Parsed `Field.Row` and `Field.Col` coordinates are also 1-based;
+`Screen.Dimensions()` reports the current screen dimensions.
+
+The implemented subset is Clear Unit (24x80), Write Display, Start of Header,
+Set Buffer Address, Insert/Move Cursor, Repeat to Address, basic Start Field,
+terminal Read MDT/Read Input commands, and Cancel Invite, carried in Output,
+Put/Get, and Invite records. Text uses IBM code page 037. Only zero CC1 and CC2
+alarm/unlock bits are accepted. Malformed lengths/addresses and unsupported
+commands fail without committing partial record changes.
+
+RFC 2877 updates RFC 1205, and RFC 4777 obsoletes RFC 2877.
+
+The official RFC
+pages are [854](https://www.rfc-editor.org/rfc/rfc854.html),
+[855](https://www.rfc-editor.org/rfc/rfc855.html),
+[856](https://www.rfc-editor.org/rfc/rfc856.html),
+[885](https://www.rfc-editor.org/rfc/rfc885.html),
+[1091](https://www.rfc-editor.org/rfc/rfc1091.html),
+[1205](https://www.rfc-editor.org/rfc/rfc1205.html),
+[2877](https://www.rfc-editor.org/rfc/rfc2877.html), and
+[4777](https://www.rfc-editor.org/rfc/rfc4777.html). See also IBM's
+[5494 Functions Reference, SC30-3533](https://bitsavers.org/pdf/ibm/5494/).
 
 Run offline validation with `go test ./...` and `go vet ./...`.
 
@@ -104,14 +146,19 @@ never returned as successes. One goroutine may read at a time; writes and
 
 - The client responds to server-initiated Binary, EOR and Terminal-Type
   negotiations for an IBM-3477-FC. It does not negotiate NEW-ENVIRON.
-- `Screen.Parse5250` supports only the startup subset above. Query replies,
+- `Screen.Parse5250` and `Screen.Send` support only the subset above. Query replies,
   alternate screen sizes, extended fields/orders, field-mutating controls,
   save/restore, and other unimplemented operations return
   `ErrUnsupported5250Operation`. Hosts requiring those features will fail
   explicitly. The terminal type remains IBM-3477-FC, but its full capabilities
   are not implemented; this is not a general-purpose emulator.
-- `Screen.Send` is not implemented. Local `Screen.Write` does not send input or
-  validate fields. Code page 037 encoding remains available via `EncodeEBCDIC`.
+- `IsReady` reflects the most recently processed host invitation. It cannot
+  guarantee upstream availability between records; failed reads or writes are
+  surfaced as session errors. Direct concurrent access to exported `Fields`,
+  `Row`, `Col`, or `Indicators` while `Run` is active is not synchronized; use
+  `InputFields()` and `Dimensions()` for safe snapshots.
+- Local `Screen.Write` does not send input or validate fields. Code page 037
+  encoding remains available via `EncodeEBCDIC`.
 - Plain Telnet is unencrypted; do not send credentials over an untrusted
   network. The PUB400 harness uses TLS and has been checked against the live
   unauthenticated sign-in flow; authentication and broader interoperability
