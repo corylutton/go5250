@@ -1,3 +1,6 @@
+// Copyright 2023-2026 Cory Lutton
+// SPDX-License-Identifier: MIT
+
 package go5250
 
 import (

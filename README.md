@@ -216,3 +216,7 @@ flowchart TD
 `displayParser` is an internal helper rather than a separate long-lived
 component. It parses records into temporary screen state so `Screen` can commit
 the result atomically after validation succeeds.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
