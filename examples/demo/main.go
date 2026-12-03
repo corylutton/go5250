@@ -29,22 +29,9 @@ func main() {
 		log.Fatalf("invalid port: %v", parseErr)
 	}
 
-	conn, err := go5250.Dial(host, port)
-	if err != nil {
-		log.Fatal(err)
-	}
-	defer func() {
-		if err := conn.Close(); err != nil {
-			log.Printf("disconnect: %v", err)
-		}
-	}()
-	record, err := conn.ReadRecord()
-	if err != nil {
-		log.Fatal(err)
-	}
-	header, payload, err := go5250.DecodeGDS(record)
-	if err != nil {
-		log.Fatal(err)
-	}
-	fmt.Printf("opcode %02x, flags %04x, payload %x\n", header.OpCode, header.Flags, payload)
+	s := go5250.NewScreen()
+	s.Connect(host, port)
+	defer s.Disconnect()
+
+	fmt.Println(s.Read())
 }
