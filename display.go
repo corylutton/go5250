@@ -138,8 +138,6 @@ func (p *displayParser) writeDisplay() error {
 			}
 			p.screen.headerData = append([]byte(nil), header...)
 			p.screen.inputFields = nil
-			p.screen.modified = make(map[int]bool)
-			p.screen.fieldValues = make(map[int]string)
 		case OCSetBufferAddress:
 			position, err := p.take(2)
 			if err != nil {
@@ -257,6 +255,8 @@ func (p *displayParser) startField() error {
 	replaced := false
 	for i, existing := range p.screen.inputFields {
 		if existing.Row == field.Row && existing.Col == field.Col {
+			field.locallyModified = existing.locallyModified
+			field.inputValue = existing.inputValue
 			p.screen.inputFields[i] = field
 			replaced = true
 			break

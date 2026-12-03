@@ -18,7 +18,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -133,8 +132,6 @@ type Screen struct {
 	runErr       error
 	runDone      chan error
 	stateChanged chan struct{}
-	modified     map[int]bool
-	fieldValues  map[int]string
 }
 
 // NewScreen creates an unconnected screen with 27-by-132 dimensions.
@@ -143,8 +140,6 @@ func NewScreen() *Screen {
 		Row:          27,
 		Col:          132,
 		stateChanged: make(chan struct{}),
-		modified:     make(map[int]bool),
-		fieldValues:  make(map[int]string),
 	}
 	s.resetState()
 	return s
@@ -436,18 +431,14 @@ func (s *Screen) Send(aidKey byte) error {
 				field.Length > len(s.buffer)-position {
 				return fmt.Errorf("input field at row %d column %d has invalid bounds", field.Row, field.Col)
 			}
-			if s.readCommand == CmdReadMDT && !s.modified[position] {
+			if s.readCommand == CmdReadMDT && !field.locallyModified {
 				continue
 			}
 			if field.IsTransparent() {
 				return fmt.Errorf("%w: transparent field at row %d column %d",
 					ErrUnsupported5250Operation, field.Row, field.Col)
 			}
-			fieldValue, ok := s.fieldValues[position]
-			if !ok {
-				return fmt.Errorf("input field at row %d column %d has no value", field.Row, field.Col)
-			}
-			value, err := EncodeEBCDIC(fieldValue)
+			value, err := EncodeEBCDIC(field.inputValue)
 			if err != nil {
 				return fmt.Errorf("encode input field at row %d column %d: %w", field.Row, field.Col, err)
 			}
@@ -459,6 +450,7 @@ func (s *Screen) Send(aidKey byte) error {
 				payload = append(payload, OCSetBufferAddress, byte(attribute/s.Col+1), byte(attribute%s.Col+1))
 			}
 			payload = append(payload, value...)
+
 			for i := len(value); i < field.Length; i++ {
 				payload = append(payload, 0x40) // Pad with EBCDIC space for remaining field length
 			}
@@ -483,7 +475,9 @@ func (s *Screen) Send(aidKey byte) error {
 	s.invited = false
 	s.readPending = false
 	s.readCommand = 0
-	clear(s.modified)
+	for i := range s.inputFields {
+		s.inputFields[i].locallyModified = false
+	}
 	s.signalStateLocked()
 	return nil
 }
@@ -563,9 +557,9 @@ func (s *Screen) SetField(row, col int, value string) error {
 				s.buffer[start+i] = text[i]
 			}
 		}
-		s.fieldValues[start] = value
 		field.Value = string(s.visibleBuffer()[start : start+field.Length])
-		s.modified[start] = true
+		field.inputValue = value
+		field.locallyModified = true
 		return nil
 	}
 	return fmt.Errorf("no input field starts at row %d column %d", row, col)
@@ -623,11 +617,7 @@ func (s *Screen) parse5250Locked(data []byte) error {
 		readPending: readPending,
 		invited:     gds.OpCode == OPInvite || gds.OpCode == OPPutGet,
 		readCommand: readCommand,
-		modified:    make(map[int]bool, len(s.modified)),
-		fieldValues: make(map[int]string, len(s.fieldValues)),
 	}
-	maps.Copy(next.modified, s.modified)
-	maps.Copy(next.fieldValues, s.fieldValues)
 
 	// Parse the display payload and update the next screen state accordingly.
 	parser := displayParser{screen: next, data: payload}
@@ -649,7 +639,7 @@ func (s *Screen) parse5250Locked(data []byte) error {
 		}
 		end := position + field.Length
 		if parser.displayWritten {
-			next.fieldValues[position] = string(next.buffer[position:end])
+			field.inputValue = string(next.buffer[position:end])
 		}
 		field.Value = string(visible[position:end])
 	}
@@ -665,8 +655,6 @@ func (s *Screen) parse5250Locked(data []byte) error {
 	s.readPending = next.readPending
 	s.invited = next.invited
 	s.readCommand = next.readCommand
-	s.modified = next.modified
-	s.fieldValues = next.fieldValues
 	s.signalStateLocked()
 	return nil
 }
@@ -698,7 +686,9 @@ func (s *Screen) Receive(conn *Connection) error {
 	s.readPending = false
 	s.invited = false
 	s.readCommand = 0
-	clear(s.modified)
+	for i := range s.inputFields {
+		s.inputFields[i].locallyModified = false
+	}
 	s.signalStateLocked()
 	s.mu.Unlock()
 	defer func() {
@@ -764,8 +754,6 @@ func (s *Screen) resetState() {
 	s.readPending = false
 	s.invited = false
 	s.readCommand = 0
-	s.modified = make(map[int]bool)
-	s.fieldValues = make(map[int]string)
 	s.resetBuffer()
 }
 

@@ -26,6 +26,9 @@ type Field struct {
 	Length       int
 	Value        string
 	ControlWords []FieldControlWord
+
+	locallyModified bool
+	inputValue      string
 }
 
 func (f Field) FieldFormat1() FieldFormat1 {
