@@ -1,4 +1,4 @@
-module go5250
+module github.com/corylutton/go5250
 
 go 1.27.1
 

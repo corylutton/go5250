@@ -12,7 +12,7 @@ import (
 	"strconv"
 	"time"
 
-	"go5250"
+	"github.com/corylutton/go5250"
 )
 
 type config struct {
