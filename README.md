@@ -170,3 +170,19 @@ never returned as successes. One goroutine may read at a time; writes and
   network. The PUB400 harness uses TLS and has been checked against the live
   unauthenticated sign-in flow; authentication and broader interoperability
   remain future work.
+
+## Basic application flow
+
+```mermaid
+flowchart TD
+    app["Application"]
+    app -->|SetField / Send / Read / InputFields| screen["Screen<br/><br/>Terminal state<br/>• screen buffer<br/>• attributes and cursor<br/>• parsed fields<br/>• invitation/read state<br/>• values and MDT flags"]
+    screen -->|Incoming record| parser["displayParser<br/><br/>Parses 5250 commands<br/>and orders"]
+    parser -->|Commit parsed state| screen
+    screen -->|ReadRecord / WriteRecord|connection["Connection<br/><br/>Transport framing<br/>• net.Conn / TLS<br/>• Telnet negotiation<br/>• GDS record framing<br/>• IAC escaping and EOR"]
+    connection -->|TCP or TLS| host["Network / host"]
+```
+
+`displayParser` is an internal helper rather than a separate long-lived
+component. It parses records into temporary screen state so `Screen` can commit
+the result atomically after validation succeeds.
