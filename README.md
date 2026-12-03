@@ -100,7 +100,9 @@ the next host record and transport errors determine the outcome.
 Parsed `Field.Row` and `Field.Col` coordinates are also 1-based;
 `Screen.Dimensions()` reports the current screen dimensions.
 
-The implemented subset is Clear Unit (24x80), Write Display, Start of Header,
+GDS display-flow records and the startup/configuration flow record are decoded
+separately; startup records are accepted without mutating display state.
+The implemented display subset is Clear Unit (24x80), Write Display, Start of Header,
 Set Buffer Address, Insert/Move Cursor, Repeat to Address, basic Start Field,
 terminal Read MDT/Read Input commands, and Cancel Invite, carried in Output,
 Put/Get, and Invite records. Text uses IBM code page 037. Only zero CC1 and CC2

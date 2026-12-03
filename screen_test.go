@@ -23,6 +23,32 @@ func TestParse5250RejectsUnsupportedQuery(t *testing.T) {
 	}
 }
 
+func TestParse5250AcceptsStartupRecord(t *testing.T) {
+	record := []byte{
+		0x00, 0x49, 0x12, 0xa0, 0x90, 0x00,
+		0x05, 0x60, 0x06, 0x00, 0x20,
+		0xc0, 0x00, 0x3d, 0x00, 0x00,
+		0xc9, 0xf9, 0xf0, 0xf2,
+	}
+	for len(record) < 0x49 {
+		record = append(record, 0)
+	}
+	screen := NewScreen()
+	screen.displayed = true
+	screen.inputFields = []Field{{Row: 1, Col: 2, Length: 1, Value: "A"}}
+	rows, cols := screen.Dimensions()
+	fields := screen.InputFields()
+	text := screen.Read()
+	if err := screen.Parse5250(record); err != nil {
+		t.Fatalf("Parse5250 startup record = %v", err)
+	}
+	afterRows, afterCols := screen.Dimensions()
+	if afterRows != rows || afterCols != cols || screen.Read() != text ||
+		!reflect.DeepEqual(screen.InputFields(), fields) {
+		t.Fatal("startup record changed screen state")
+	}
+}
+
 func TestEncodeEBCDICRejectsUnrepresentableText(t *testing.T) {
 	_, err := EncodeEBCDIC("snowman ☃")
 	if err == nil {

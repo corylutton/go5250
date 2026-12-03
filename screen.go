@@ -629,6 +629,9 @@ func (s *Screen) parse5250Locked(data []byte) error {
 	if err != nil {
 		return err
 	}
+	if gds.FlowType == GDSFlowStartup {
+		return nil
+	}
 	if gds.OpCode == OPNone && gds.Flags == 0 && len(payload) == 0 {
 		return nil
 	}
