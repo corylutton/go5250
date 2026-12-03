@@ -77,9 +77,13 @@ and display-attribute helpers. Recognized Field Control Words are retained in
 `ControlWords`, but only metadata that does not require byte-transparent input
 is currently applied.
 `Screen.Send(aid)` serializes modified fields for Read MDT or all input fields
-for Read Input, then sends the AID. It fails unless the session is active and
+for Read Input, then sends the AID. Use the `AIDEnter`, `AIDF1` through `AIDF24`,
+and other `AID` constants to identify keys. It fails unless the session is active and
 the host has invited the workstation. Its cursor address comes from the
 Insert/Move Cursor order, defaulting to row 1, column 1 if neither was sent.
+`Screen.SendAt(row, col, aid)` sets the 1-based cursor position before sending.
+Read MDT responses identify each modified field by its first data position,
+not the preceding display-attribute position.
 Function-key data masks in Start of Header are honored for F1 through F24.
 Use `InputFields()` for a snapshot of field metadata while a session is running.
 `Screen.Write` remains a local screen buffer operation; it does not change input
