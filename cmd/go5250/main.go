@@ -146,7 +146,6 @@ func handleConnection(c net.Conn, host string, port int) {
 	}
 	defer s.Disconnect()
 
-	exit := false
 	readDone := make(chan struct{})
 	defer close(readDone)
 	reads := readClientLines(c, readDone)
@@ -202,15 +201,12 @@ func handleConnection(c net.Conn, host string, port int) {
 			handleSendCommand(c, s, args)
 			continue
 		case "QUIT":
-			exit = true
+			c.Write([]byte("OK: Goodbye\n"))
+			return
 		default:
 			c.Write([]byte("ERROR: Unknown Command\n"))
 		}
-		if exit {
-			break
-		}
 	}
-	_, _ = c.Write([]byte("OK: Goodbye\n"))
 }
 
 func handleGetCommand(c net.Conn, s *go5250.Screen, args []string) {
