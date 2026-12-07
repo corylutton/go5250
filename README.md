@@ -36,9 +36,18 @@ Available flags:
 To build a standalone executable:
 
 ```sh
-go build -o go5250 ./cmd/go5250
-./go5250 -system host:port -port 4000
+make build
+./dist/go5250 -system host:port -port 4000
 ```
+
+`make build` disables CGO and honors `GOOS` and `GOARCH`, allowing the command
+to be cross-compiled without changing the source. Run `make release` to build
+Linux archives, Windows executables, and checksums for amd64 and arm64. GitHub
+Actions runs the same release packaging automatically when a `v*` library
+version tag is pushed, and publishes the artifacts on the matching GitHub
+release.
+
+The binary reports its embedded release tag with `go5250 -version`.
 
 ### Protocol
 

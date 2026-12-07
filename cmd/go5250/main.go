@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -17,11 +18,14 @@ import (
 )
 
 var (
-	argSystem = flag.String("system", "", "The system to connect to as host:port")
-	argPort   = flag.Int("port", 4000, "Port number to listen on")
-	argDelay  = flag.Int("delay", 25, "Milliseconds of delay between actions")
-	argDebug  = flag.Bool("debug", false, "Enable debug logging")
+	argSystem  = flag.String("system", "", "The system to connect to as host:port")
+	argPort    = flag.Int("port", 4000, "Port number to listen on")
+	argDelay   = flag.Int("delay", 25, "Milliseconds of delay between actions")
+	argDebug   = flag.Bool("debug", false, "Enable debug logging")
+	argVersion = flag.Bool("version", false, "Print version and exit")
 )
+
+var version = "dev"
 
 const HEADER = `
 Go5250 TCP Server
@@ -80,6 +84,10 @@ type clientRead struct {
 
 func main() {
 	flag.Parse()
+	if *argVersion {
+		fmt.Println(version)
+		return
+	}
 	if *argSystem == "" {
 		log.Fatalln("ERROR: -system argument is required")
 	}
