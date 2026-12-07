@@ -665,6 +665,42 @@ func screenRecordWire(t *testing.T, record []byte) []byte {
 	return append(stream, TNIAC, TNEORCmd)
 }
 
+func TestConnectHonorsContextDuringInitialScreenWait(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	accepted := make(chan net.Conn, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err == nil {
+			accepted <- conn
+		}
+	}()
+
+	address := listener.Addr().(*net.TCPAddr)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+
+	screen := NewScreen()
+	err = screen.Connect(ctx, address.IP.String(), address.Port)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Connect() = %v, want context deadline exceeded", err)
+	}
+	if screen.IsReady() {
+		t.Fatal("timed-out connection left the screen ready")
+	}
+
+	select {
+	case conn := <-accepted:
+		_ = conn.Close()
+	case <-time.After(time.Second):
+		t.Fatal("test server did not accept connection")
+	}
+}
+
 func TestReceiveSignInScreenAcrossRecords(t *testing.T) {
 	first := []byte{CmdESC, CmdClearUnit, CmdESC, CmdWriteDisplay, 0, 0x18,
 		OCStartHeader, 7, 0, 0, 0, 24, 0, 0, 0,

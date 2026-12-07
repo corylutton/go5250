@@ -169,9 +169,16 @@ func NewScreen() *Screen {
 }
 
 // Connect opens a plaintext Telnet connection, waits for the initial invited
-// screen, then continues processing host records in the background.
-func (s *Screen) Connect(host string, port int) error {
-	conn, err := Dial(host, port)
+// screen, then continues processing host records in the background. The
+// context bounds connection setup and the initial screen wait.
+func (s *Screen) Connect(ctx context.Context, host string, port int) error {
+	if ctx == nil {
+		return errors.New("5250 connection context is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	conn, err := DialContext(ctx, host, port)
 	if err != nil {
 		return err
 	}
@@ -187,7 +194,7 @@ func (s *Screen) Connect(host string, port int) error {
 		done <- err
 		close(done)
 	}()
-	if err := s.waitReadyFor(context.Background(), true, conn); err != nil {
+	if err := s.waitReadyFor(ctx, true, conn); err != nil {
 		_ = s.disconnect(conn)
 		return err
 	}

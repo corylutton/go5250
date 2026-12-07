@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net"
@@ -30,7 +31,9 @@ func main() {
 	}
 
 	s := go5250.NewScreen()
-	s.Connect(host, port)
+	if err := s.Connect(context.Background(), host, port); err != nil {
+		log.Fatal(err)
+	}
 	defer s.Disconnect()
 
 	fmt.Println(s.Read())

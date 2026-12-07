@@ -6,6 +6,86 @@ limited display parser verified against PUB400's sign-in screen, plus an
 invitation-gated input sender for the implemented subset. It is not a
 general-purpose 5250 emulator.
 
+## TCP command server
+
+`cmd/go5250` exposes a small line-oriented TCP bridge in front of an interactive
+5250 session. It is useful for automation that needs to read screen ranges, set
+input fields, and send attention keys without using the Go API directly.
+
+Start the server by supplying the upstream IBM 5250 system:
+
+```sh
+go run ./cmd/go5250 -system host:port
+```
+
+By default, the bridge listens on TCP port 4000. Each client connection creates
+its own upstream plaintext Telnet session. The server waits for an initial
+display and host input invitation before accepting commands on that client
+connection. Upstream connection setup is bounded by the package's default
+five-second timeout, and an upstream session failure is reported to the client.
+
+Available flags:
+
+| Flag      | Default | Meaning                                                         |
+| --------- | ------- | --------------------------------------------------------------- |
+| `-system` |         | Required upstream IBM 5250 address in `host:port` form          |
+| `-port`   | `4000`  | Local TCP port on which to listen                               |
+| `-delay`  | `25`    | Milliseconds to wait before sending an AID key; minimum is 10   |
+| `-debug`  | `false` | Log the current 5250 screen before waiting for each command     |
+
+To build a standalone executable:
+
+```sh
+go build -o go5250 ./cmd/go5250
+./go5250 -system host:port -port 4000
+```
+
+### Protocol
+
+Commands and responses are newline-delimited text. Rows and columns are
+one-based. `SET` coordinates identify the first data position of a parsed input
+field, not the preceding display-attribute position.
+
+| Command | Description | Success response |
+| ------- | ----------- | ---------------- |
+| `GET row col length` | Read a fixed number of characters from the screen | The requested text, followed by `\n` |
+| `SET row col text` | Set an existing writable input field | `OK` |
+| `SEND aid` | Send an attention key and wait for the next host invitation | `OK` |
+| `QUIT` | Close the client session | `OK: Goodbye` |
+
+For example:
+
+```text
+SET 3 10 MYUSER
+SET 4 10 MYPASSWORD
+SEND @E
+GET 1 1 80
+QUIT
+```
+
+The supported AID mnemonics are:
+
+| Key | Mnemonic |
+| --- | -------- |
+| Enter | `@E` |
+| F1-F9 | `@1` through `@9` |
+| F10-F24 | `@a` through `@o` |
+
+`SEND` waits up to 15 seconds for the next host read invitation. The AID is
+already transmitted when the wait begins, so a timeout does not mean the host
+action was rolled back. A new invitation also does not, by itself, prove that
+the application accepted the input.
+
+Command errors begin with `ERROR:`. The bridge currently supports the same
+limited 5250 display and input subset as the library: arbitrary host screens
+or byte-transparent fields may be rejected. Passwords and other sensitive
+screen contents may be exposed with `-debug`, so debug logging should only be
+used in trusted environments.
+
+The command server uses plaintext Telnet to the upstream host. Do not use it
+across an untrusted network when confidentiality is required; use the library
+with a TLS-wrapped `Connection` for TLS scenarios.
+
 ## PUB400 sign-in screen harness
 
 ```sh
@@ -54,11 +134,11 @@ fresh display and a read invitation are received, and acknowledges host Cancel
 Invite records as required by RFC 1205.
 
 For an interactive session, use `Screen.Run(conn)` in a goroutine or
-`Screen.Connect()`; both continuously process host records until the connection
-ends. `Connect` uses plaintext Telnet and waits for the initial screen and
-invitation; prefer a TLS-wrapped connection passed to `Run` for secure sessions.
-`Screen.Done()` reports the terminal session error. `Screen.Disconnect()` closes
-the active connection.
+`Screen.Connect(ctx, host, port)`; both continuously process host records until
+the connection ends. `Connect` uses plaintext Telnet and applies `ctx` while
+dialing and waiting for the initial screen and invitation; prefer a TLS-wrapped
+connection passed to `Run` for secure sessions. `Screen.Done()` reports the
+terminal session error. `Screen.Disconnect()` closes the active connection.
 
 `Screen.IsReady()` reports the last observed host invitation, not whether the
 remote system is currently healthy. An invitation is established by a host read
