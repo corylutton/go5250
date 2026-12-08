@@ -91,7 +91,7 @@ func TestSaveScreenRequestAndResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	screen := NewScreen()
-	screen.Row, screen.Col = 24, 80
+	screen.row, screen.col = 24, 80
 	screen.resetBuffer()
 	screen.buffer[0] = 'A'
 	screen.attributes[1] = 0x24
@@ -137,7 +137,7 @@ func TestSaveScreenRequestAndResponse(t *testing.T) {
 		t.Fatal("saved state does not match screen")
 	}
 	after := screenState{
-		Row: screen.Row, Col: screen.Col,
+		Row: screen.row, Col: screen.col,
 		Buffer:     append([]rune(nil), screen.buffer...),
 		Attributes: append([]byte(nil), screen.attributes...),
 		HeaderData: append([]byte(nil), screen.headerData...),
@@ -162,7 +162,7 @@ func TestReadScreenRequestAndResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	screen := NewScreen()
-	screen.Row, screen.Col = 24, 80
+	screen.row, screen.col = 24, 80
 	screen.resetBuffer()
 	screen.buffer[0] = 'A'
 	screen.buffer[1] = 'B'
@@ -183,8 +183,8 @@ func TestReadScreenRequestAndResponse(t *testing.T) {
 	if response.Flags != gdsClientFlags || response.OpCode != OPReadScreen {
 		t.Fatalf("read screen response header = %+v", response)
 	}
-	if len(payload) != screen.Row*screen.Col {
-		t.Fatalf("read screen image = %d bytes, want %d", len(payload), screen.Row*screen.Col)
+	if len(payload) != screen.row*screen.col {
+		t.Fatalf("read screen image = %d bytes, want %d", len(payload), screen.row*screen.col)
 	}
 	wantPrefix := []byte{0xc1, 0x24, 0x40, 0x40}
 	if !bytes.Equal(payload[:len(wantPrefix)], wantPrefix) {
@@ -221,7 +221,7 @@ func (s *Screen) saveSnapshotForTest() screenState {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return screenState{
-		Row: s.Row, Col: s.Col,
+		Row: s.row, Col: s.col,
 		Buffer:     append([]rune(nil), s.buffer...),
 		Attributes: append([]byte(nil), s.attributes...),
 		HeaderData: append([]byte(nil), s.headerData...),
@@ -277,7 +277,7 @@ func TestDisconnectDiscardsSavedScreens(t *testing.T) {
 
 func TestRestoreScreenRestoresSnapshotWithoutInvitation(t *testing.T) {
 	screen := NewScreen()
-	screen.Row, screen.Col = 24, 80
+	screen.row, screen.col = 24, 80
 	screen.resetBuffer()
 	screen.buffer[0] = 'A'
 	screen.attributes[1] = 0x24
@@ -304,7 +304,7 @@ func TestRestoreScreenRestoresSnapshotWithoutInvitation(t *testing.T) {
 
 	screen.buffer[0] = 'Z'
 	screen.attributes[1] = 0
-	screen.Row, screen.Col = 27, 132
+	screen.row, screen.col = 27, 132
 	screen.resetBuffer()
 	screen.cursor = 99
 	screen.headerData = nil
@@ -726,8 +726,8 @@ func TestReceiveSignInScreenAcrossRecords(t *testing.T) {
 		t.Fatal(err)
 	}
 	lines := strings.Split(strings.TrimSuffix(screen.Read(), "\n"), "\n")
-	if screen.Row != 24 || screen.Col != 80 || len(lines) != 24 {
-		t.Fatalf("screen dimensions = %dx%d, printed rows = %d", screen.Row, screen.Col, len(lines))
+	if screen.row != 24 || screen.col != 80 || len(lines) != 24 {
+		t.Fatalf("screen dimensions = %dx%d, printed rows = %d", screen.row, screen.col, len(lines))
 	}
 	for _, line := range lines {
 		if len([]rune(line)) != 80 {
@@ -1085,7 +1085,7 @@ func TestSendAtRejectsOutOfRangeCoordinates(t *testing.T) {
 	screen := NewScreen()
 	screen.cursor = 7
 	for _, tt := range []struct{ row, col int }{
-		{0, 1}, {1, 0}, {1, screen.Col + 1}, {screen.Row + 1, 1}, {2, 1 - screen.Col},
+		{0, 1}, {1, 0}, {1, screen.col + 1}, {screen.row + 1, 1}, {2, 1 - screen.col},
 	} {
 		if err := screen.SendAt(context.Background(), tt.row, tt.col, AIDEnter); err == nil || !strings.Contains(err.Error(), "cursor position out of range") {
 			t.Errorf("SendAt(%d, %d) = %v, want out-of-range error", tt.row, tt.col, err)

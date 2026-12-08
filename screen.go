@@ -105,8 +105,8 @@ var (
 
 // Screen represents a 5250 terminal screen.
 type Screen struct {
-	Row int
-	Col int
+	row int
+	col int
 
 	buffer            []rune
 	attributes        []byte
@@ -160,8 +160,8 @@ type screenState struct {
 // NewScreen creates an unconnected screen with 27-by-132 dimensions.
 func NewScreen() *Screen {
 	s := &Screen{
-		Row:          27,
-		Col:          132,
+		row:          27,
+		col:          132,
 		stateChanged: make(chan struct{}),
 	}
 	s.resetState()
@@ -296,7 +296,7 @@ func (s *Screen) InputFields() []Field {
 func (s *Screen) Dimensions() (rows, columns int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.Row, s.Col
+	return s.row, s.col
 }
 
 // Cursor returns the one-based current cursor position. It returns 0, 0 when
@@ -304,10 +304,10 @@ func (s *Screen) Dimensions() (rows, columns int) {
 func (s *Screen) Cursor() (row, col int) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if s.Col <= 0 || s.cursor < 0 || s.cursor >= len(s.buffer) {
+	if s.col <= 0 || s.cursor < 0 || s.cursor >= len(s.buffer) {
 		return 0, 0
 	}
-	return s.cursor/s.Col + 1, s.cursor%s.Col + 1
+	return s.cursor/s.col + 1, s.cursor%s.col + 1
 }
 
 // WaitReady waits until the active session receives a host read invitation.
@@ -433,9 +433,9 @@ func (s *Screen) Read() string {
 	defer s.mu.RUnlock()
 	text := s.visibleBuffer()
 	var out strings.Builder
-	for row := 0; row < s.Row; row++ {
-		start := row * s.Col
-		out.WriteString(string(text[start : start+s.Col]))
+	for row := 0; row < s.row; row++ {
+		start := row * s.col
+		out.WriteString(string(text[start : start+s.col]))
 		out.WriteByte('\n')
 	}
 	return out.String()
@@ -446,10 +446,10 @@ func (s *Screen) Read() string {
 func (s *Screen) ReadRange(row, col, length int) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if row < 1 || col < 1 || length <= 0 || row > s.Row || col > s.Col {
+	if row < 1 || col < 1 || length <= 0 || row > s.row || col > s.col {
 		return ""
 	}
-	start := (row-1)*s.Col + col - 1
+	start := (row-1)*s.col + col - 1
 	end := start + length
 	if end < start || end > len(s.buffer) {
 		end = len(s.buffer)
@@ -467,10 +467,10 @@ func (s *Screen) sendAt(row, col int, aidKey byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if row < 1 || row > s.Row || col < 1 || col > s.Col {
+	if row < 1 || row > s.row || col < 1 || col > s.col {
 		return fmt.Errorf("cursor position out of range: row %d, column %d", row, col)
 	}
-	s.cursor = (row-1)*s.Col + col - 1
+	s.cursor = (row-1)*s.col + col - 1
 	return s.sendLocked(aidKey)
 }
 
@@ -528,14 +528,14 @@ func (s *Screen) sendLocked(aidKey byte) error {
 		return fmt.Errorf("5250 cursor address %d is out of bounds", s.cursor)
 	}
 	// Construct the payload starting with the row, col, and AID key
-	payload := []byte{byte(s.cursor/s.Col + 1), byte(s.cursor%s.Col + 1), aidKey}
+	payload := []byte{byte(s.cursor/s.col + 1), byte(s.cursor%s.col + 1), aidKey}
 	// These should be SBA (Set Buffer Address) sequences for each modified field if this aid key sends field data
 	if aidSendsFieldData(aidKey, s.headerData) {
 		for _, field := range s.inputFields {
-			if field.Row < 1 || field.Col < 1 || field.Row > s.Row || field.Col > s.Col {
+			if field.Row < 1 || field.Col < 1 || field.Row > s.row || field.Col > s.col {
 				return fmt.Errorf("input field at row %d column %d has invalid bounds", field.Row, field.Col)
 			}
-			position := (field.Row-1)*s.Col + field.Col - 1
+			position := (field.Row-1)*s.col + field.Col - 1
 			if field.Length <= 0 || position < 0 || position >= len(s.buffer) ||
 				field.Length > len(s.buffer)-position {
 				return fmt.Errorf("input field at row %d column %d has invalid bounds", field.Row, field.Col)
@@ -629,10 +629,10 @@ func aidSendsFieldData(aidKey byte, header []byte) bool {
 func (s *Screen) Write(row, col int, data string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if row < 1 || col < 1 || row > s.Row || col > s.Col {
+	if row < 1 || col < 1 || row > s.row || col > s.col {
 		return fmt.Errorf("screen position out of range: row %d, column %d", row, col)
 	}
-	start := (row-1)*s.Col + col - 1
+	start := (row-1)*s.col + col - 1
 	text := []rune(data)
 	if start+len(text) > len(s.buffer) {
 		return fmt.Errorf("write extends beyond screen buffer")
@@ -666,7 +666,7 @@ func (s *Screen) SetField(row, col int, value string) error {
 		if len(encoded) > field.Length {
 			return fmt.Errorf("input field at row %d column %d accepts at most %d bytes", row, col, field.Length)
 		}
-		start := (row-1)*s.Col + col - 1
+		start := (row-1)*s.col + col - 1
 		if field.Length <= 0 || start < 0 || start >= len(s.buffer) || field.Length > len(s.buffer)-start {
 			return fmt.Errorf("input field at row %d column %d has invalid bounds", row, col)
 		}
@@ -766,8 +766,8 @@ func (s *Screen) parse5250Locked(data []byte) error {
 
 	// Create a new screen state based on the current state and the GDS record.
 	next := &Screen{
-		Row:              s.Row,
-		Col:              s.Col,
+		row:              s.row,
+		col:              s.col,
 		inputFields:      cloneFields(s.inputFields),
 		buffer:           append([]rune(nil), s.buffer...),
 		attributes:       append([]byte(nil), s.attributes...),
@@ -792,10 +792,10 @@ func (s *Screen) parse5250Locked(data []byte) error {
 	visible := next.visibleBuffer()
 	for i := range next.inputFields {
 		field := &next.inputFields[i]
-		if field.Row < 1 || field.Col < 1 || field.Row > next.Row || field.Col > next.Col {
+		if field.Row < 1 || field.Col < 1 || field.Row > next.row || field.Col > next.col {
 			return fmt.Errorf("input field at row %d column %d has invalid bounds", field.Row, field.Col)
 		}
-		position := (field.Row-1)*next.Col + field.Col - 1
+		position := (field.Row-1)*next.col + field.Col - 1
 		if field.Length <= 0 || position < 0 || position >= len(next.buffer) ||
 			field.Length > len(next.buffer)-position {
 			return fmt.Errorf("input field at row %d column %d has invalid bounds", field.Row, field.Col)
@@ -806,8 +806,8 @@ func (s *Screen) parse5250Locked(data []byte) error {
 		}
 		field.Value = string(visible[position:end])
 	}
-	s.Row = next.Row
-	s.Col = next.Col
+	s.row = next.row
+	s.col = next.col
 	s.inputFields = next.inputFields
 	s.buffer = next.buffer
 	s.attributes = next.attributes
@@ -981,8 +981,8 @@ func (s *Screen) saveScreenLocked() []byte {
 	copy(token[:], "G525S\x01")
 	binary.BigEndian.PutUint64(token[8:], s.saveSequence)
 	state := screenState{
-		Row:              s.Row,
-		Col:              s.Col,
+		Row:              s.row,
+		Col:              s.col,
 		Buffer:           append([]rune(nil), s.buffer...),
 		Attributes:       append([]byte(nil), s.attributes...),
 		HeaderData:       append([]byte(nil), s.headerData...),
@@ -1051,8 +1051,8 @@ func (s *Screen) restoreScreenLocked(payload []byte) error {
 
 // applyScreenStateLocked applies the given screen state to the current screen. It must be called with the screen lock held.
 func (s *Screen) applyScreenStateLocked(state screenState) {
-	s.Row = state.Row
-	s.Col = state.Col
+	s.row = state.Row
+	s.col = state.Col
 	s.buffer = append([]rune(nil), state.Buffer...)
 	s.attributes = append([]byte(nil), state.Attributes...)
 	s.headerData = append([]byte(nil), state.HeaderData...)
@@ -1095,7 +1095,7 @@ func (s *Screen) signalStateLocked() {
 
 // resetBuffer clears the screen buffer and attributes, initializing them to default values.
 func (s *Screen) resetBuffer() {
-	s.buffer = make([]rune, s.Row*s.Col)
+	s.buffer = make([]rune, s.row*s.col)
 	s.attributes = make([]byte, len(s.buffer))
 	for i := range s.buffer {
 		s.buffer[i] = ' '

@@ -47,7 +47,7 @@ func (p *displayParser) parse() error {
 		}
 		switch command[1] {
 		case CmdClearUnit:
-			p.screen.Row, p.screen.Col = 24, 80
+			p.screen.row, p.screen.col = 24, 80
 			invited := p.screen.invited
 			p.screen.resetState()
 			p.screen.invited = invited
@@ -59,7 +59,7 @@ func (p *displayParser) parse() error {
 			if parameter[0] != 0 && parameter[0] != 0x80 {
 				return p.unsupported("clear unit alternate parameter", parameter[0])
 			}
-			p.screen.Row, p.screen.Col = 27, 132
+			p.screen.row, p.screen.col = 27, 132
 			invited := p.screen.invited
 			p.screen.resetState()
 			p.screen.invited = invited
@@ -158,7 +158,7 @@ func (p *displayParser) applyFieldControl(cc1 byte) {
 
 // clearFieldValue clears the input value of the specified field and updates the screen buffer accordingly.
 func (p *displayParser) clearFieldValue(field *Field) {
-	start := (field.Row-1)*p.screen.Col + field.Col - 1
+	start := (field.Row-1)*p.screen.col + field.Col - 1
 	for i := start; i < start+field.Length; i++ {
 		p.screen.buffer[i] = ' '
 	}
@@ -191,10 +191,10 @@ func (p *displayParser) writeStructuredField() error {
 
 // address calculates the linear buffer address corresponding to the given row and column on the screen.
 func (p *displayParser) address(row, col byte) (int, error) {
-	if row == 0 || col == 0 || int(row) > p.screen.Row || int(col) > p.screen.Col {
-		return 0, fmt.Errorf("invalid 5250 address: row %d, column %d (%dx%d screen)", row, col, p.screen.Row, p.screen.Col)
+	if row == 0 || col == 0 || int(row) > p.screen.row || int(col) > p.screen.col {
+		return 0, fmt.Errorf("invalid 5250 address: row %d, column %d (%dx%d screen)", row, col, p.screen.row, p.screen.col)
 	}
-	return (int(row)-1)*p.screen.Col + int(col) - 1, nil
+	return (int(row)-1)*p.screen.col + int(col) - 1, nil
 }
 
 // put writes a single byte to the current screen address, interpreting it as either a display character or an attribute.
@@ -393,7 +393,7 @@ func (p *displayParser) startField() error {
 		return nil
 	}
 	field := Field{
-		Row: start/p.screen.Col + 1, Col: start%p.screen.Col + 1,
+		Row: start/p.screen.col + 1, Col: start%p.screen.col + 1,
 		Format1: format1, Format2: format2, Attrib: attribute, Length: length,
 		ControlWords: controlWords,
 	}
