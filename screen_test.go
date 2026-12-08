@@ -243,7 +243,7 @@ func TestSaveScreenRequestValidationAndBounds(t *testing.T) {
 			t.Fatalf("invalid save request %x unexpectedly accepted", payload)
 		}
 	}
-	for i := 0; i < maxSavedScreens+3; i++ {
+	for range maxSavedScreens + 3 {
 		request := screenRecord(t, OPSave, []byte{CmdESC, CmdSaveImmediate})
 		if err := screen.Parse5250(request); err != nil {
 			t.Fatal(err)
@@ -401,7 +401,7 @@ func TestRestoreThenReadInvitation(t *testing.T) {
 	}
 
 	result := make(chan error, 1)
-	go func() { result <- screen.SendAndWait(ctx, AIDF12) }()
+	go func() { result <- screen.Send(ctx, AIDF12) }()
 	deadline = time.After(time.Second)
 	for screen.IsReady() {
 		select {
@@ -1050,7 +1050,7 @@ func TestAIDKeyCodesAndValidation(t *testing.T) {
 			t.Errorf("validAIDKey(0x%02x) = %t, want %t", i, got, want)
 		}
 	}
-	if err := NewScreen().Send(0); err == nil || !strings.Contains(err.Error(), "unknown 5250 AID key") {
+	if err := NewScreen().Send(context.Background(), 0); err == nil || !strings.Contains(err.Error(), "unknown 5250 AID key") {
 		t.Errorf("Send with invalid AID = %v, want unknown AID error", err)
 	}
 }
@@ -1087,7 +1087,7 @@ func TestSendAtRejectsOutOfRangeCoordinates(t *testing.T) {
 	for _, tt := range []struct{ row, col int }{
 		{0, 1}, {1, 0}, {1, screen.Col + 1}, {screen.Row + 1, 1}, {2, 1 - screen.Col},
 	} {
-		if err := screen.SendAt(tt.row, tt.col, AIDEnter); err == nil || !strings.Contains(err.Error(), "cursor position out of range") {
+		if err := screen.SendAt(context.Background(), tt.row, tt.col, AIDEnter); err == nil || !strings.Contains(err.Error(), "cursor position out of range") {
 			t.Errorf("SendAt(%d, %d) = %v, want out-of-range error", tt.row, tt.col, err)
 		}
 		if screen.cursor != 7 {
@@ -1147,11 +1147,11 @@ func TestReadMDTAddressesFirstDataPosition(t *testing.T) {
 			cursorRow, cursorCol := byte(3), byte(7)
 			if tt.name == "next row" {
 				cursorRow, cursorCol = 2, 1
-				if err := screen.SendAt(int(cursorRow), int(cursorCol), AIDEnter); err != nil {
+				if err := screen.sendAt(int(cursorRow), int(cursorCol), AIDEnter); err != nil {
 					t.Fatal(err)
 				}
 			} else {
-				if err := screen.Send(AIDEnter); err != nil {
+				if err := screen.send(AIDEnter); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -1183,7 +1183,7 @@ func TestSendRequiresInvitationAndEncodesModifiedFields(t *testing.T) {
 	if screen.IsReady() {
 		t.Fatal("an invite without a host read command marked the session ready")
 	}
-	if err := screen.Send(AIDEnter); !errors.Is(err, ErrHostNotInvited) {
+	if err := screen.Send(context.Background(), AIDEnter); !errors.Is(err, ErrHostNotInvited) {
 		t.Fatalf("Send before host invitation = %v, want ErrHostNotInvited", err)
 	}
 	if err := screen.Parse5250(inputScreenRecord(t, OPPutGet, CmdReadMDT)); err != nil {
@@ -1204,7 +1204,7 @@ func TestSendRequiresInvitationAndEncodesModifiedFields(t *testing.T) {
 	if err := screen.Parse5250(screenRecord(t, OPInvite, nil)); err != nil {
 		t.Fatal(err)
 	}
-	if err := screen.Send(AIDEnter); err != nil {
+	if err := screen.send(AIDEnter); err != nil {
 		t.Fatal(err)
 	}
 	if screen.IsReady() {
@@ -1260,7 +1260,7 @@ func TestSendReadInputIncludesEveryInputFieldWithoutSBA(t *testing.T) {
 	fields := screen.InputFields()
 	fields[0].Row = 2
 	fields = append(fields, Field{Row: 3, Col: 1, Length: 1})
-	if err := screen.Send(AIDEnter); err != nil {
+	if err := screen.send(AIDEnter); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1304,7 +1304,7 @@ func TestSendHonorsFunctionKeyFieldDataMask(t *testing.T) {
 	if err := screen.SetField(1, 2, "X"); err != nil {
 		t.Fatal(err)
 	}
-	if err := screen.Send(AIDF1); err != nil {
+	if err := screen.send(AIDF1); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1319,18 +1319,18 @@ func TestSendHonorsFunctionKeyFieldDataMask(t *testing.T) {
 	_ = screen.Disconnect()
 }
 
-func TestSendAndWaitForInvitation(t *testing.T) {
+func TestSendWaitsForInvitation(t *testing.T) {
 	tests := []struct {
 		name string
 		send func(context.Context, *Screen) error
 		row  byte
 		col  byte
 	}{
-		{"SendAndWait", func(ctx context.Context, s *Screen) error {
-			return s.SendAndWait(ctx, AIDEnter)
+		{"Send", func(ctx context.Context, s *Screen) error {
+			return s.Send(ctx, AIDEnter)
 		}, 1, 2},
-		{"SendAtAndWait", func(ctx context.Context, s *Screen) error {
-			return s.SendAtAndWait(ctx, 3, 7, AIDEnter)
+		{"SendAt", func(ctx context.Context, s *Screen) error {
+			return s.SendAt(ctx, 3, 7, AIDEnter)
 		}, 3, 7},
 	}
 	for _, tt := range tests {
@@ -1389,16 +1389,16 @@ func TestSendAndWaitForInvitation(t *testing.T) {
 	}
 }
 
-func TestSendAndWaitContextAndSendErrors(t *testing.T) {
+func TestSendContextAndWaitErrors(t *testing.T) {
 	tests := []struct {
 		name string
 		send func(context.Context, *Screen) error
 	}{
-		{"SendAndWait", func(ctx context.Context, s *Screen) error {
-			return s.SendAndWait(ctx, AIDEnter)
+		{"Send", func(ctx context.Context, s *Screen) error {
+			return s.Send(ctx, AIDEnter)
 		}},
-		{"SendAtAndWait", func(ctx context.Context, s *Screen) error {
-			return s.SendAtAndWait(ctx, 1, 2, AIDEnter)
+		{"SendAt", func(ctx context.Context, s *Screen) error {
+			return s.SendAt(ctx, 1, 2, AIDEnter)
 		}},
 	}
 	for _, tt := range tests {
@@ -1457,16 +1457,16 @@ func TestSendAndWaitContextAndSendErrors(t *testing.T) {
 	}
 }
 
-func TestSendAndWaitTimeoutAfterSend(t *testing.T) {
+func TestSendTimeoutAfterSend(t *testing.T) {
 	tests := []struct {
 		name string
 		send func(context.Context, *Screen) error
 	}{
-		{"SendAndWait", func(ctx context.Context, s *Screen) error {
-			return s.SendAndWait(ctx, AIDEnter)
+		{"Send", func(ctx context.Context, s *Screen) error {
+			return s.Send(ctx, AIDEnter)
 		}},
-		{"SendAtAndWait", func(ctx context.Context, s *Screen) error {
-			return s.SendAtAndWait(ctx, 1, 2, AIDEnter)
+		{"SendAt", func(ctx context.Context, s *Screen) error {
+			return s.SendAt(ctx, 1, 2, AIDEnter)
 		}},
 	}
 	for _, tt := range tests {
@@ -1533,7 +1533,7 @@ func TestRunTracksCancelInviteAndReinvitation(t *testing.T) {
 	if screen.IsReady() {
 		t.Fatal("Cancel Invite did not revoke readiness")
 	}
-	if err := screen.Send(AIDEnter); !errors.Is(err, ErrHostNotInvited) {
+	if err := screen.Send(context.Background(), AIDEnter); !errors.Is(err, ErrHostNotInvited) {
 		t.Fatalf("Send after Cancel Invite = %v, want ErrHostNotInvited", err)
 	}
 

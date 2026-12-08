@@ -46,7 +46,7 @@ func TestProtocolLoginReplay(t *testing.T) {
 	}
 
 	result := make(chan error, 1)
-	go func() { result <- screen.SendAtAndWait(ctx, 1, 10, AIDEnter) }()
+	go func() { result <- screen.SendAt(ctx, 1, 10, AIDEnter) }()
 	deadline := time.After(time.Second)
 	for screen.IsReady() {
 		select {
@@ -135,7 +135,7 @@ func TestProtocolF4ReadScreenReplay(t *testing.T) {
 
 	result := make(chan error, 1)
 	go func() {
-		result <- screen.SendAtAndWait(ctx, 3, 12, AIDF4)
+		result <- screen.SendAt(ctx, 3, 12, AIDF4)
 	}()
 	deadline := time.After(time.Second)
 	for screen.IsReady() {

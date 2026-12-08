@@ -456,17 +456,14 @@ func (s *Screen) ReadRange(row, col, length int) string {
 	}
 	return string(s.visibleBuffer()[start:end])
 }
-
-// Send transmits the specified AID key to the host. It requires that the screen be locked.
-func (s *Screen) Send(aidKey byte) error {
+func (s *Screen) send(aidKey byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	return s.sendLocked(aidKey)
 }
 
-// SendAt positions the cursor at the specified 1-based row and column, then transmits the AID key to the host. It requires that the screen be locked.
-func (s *Screen) SendAt(row, col int, aidKey byte) error {
+func (s *Screen) sendAt(row, col int, aidKey byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -477,31 +474,31 @@ func (s *Screen) SendAt(row, col int, aidKey byte) error {
 	return s.sendLocked(aidKey)
 }
 
-// SendAndWait sends an AID and waits for the next host read invitation.
+// Send sends an AID and waits for the next host read invitation.
 // The context bounds the wait, not the send; cancellation does not undo a send.
-func (s *Screen) SendAndWait(ctx context.Context, aidKey byte) error {
+func (s *Screen) Send(ctx context.Context, aidKey byte) error {
 	if ctx == nil {
 		return errors.New("5250 readiness context is nil")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := s.Send(aidKey); err != nil {
+	if err := s.send(aidKey); err != nil {
 		return err
 	}
 	return s.WaitReady(ctx)
 }
 
-// SendAtAndWait positions the cursor, sends an AID, and waits for the next
+// SendAt positions the cursor, sends an AID, and waits for the next
 // host read invitation. The context bounds the wait, not the send.
-func (s *Screen) SendAtAndWait(ctx context.Context, row, col int, aidKey byte) error {
+func (s *Screen) SendAt(ctx context.Context, row, col int, aidKey byte) error {
 	if ctx == nil {
 		return errors.New("5250 readiness context is nil")
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := s.SendAt(row, col, aidKey); err != nil {
+	if err := s.sendAt(row, col, aidKey); err != nil {
 		return err
 	}
 	return s.WaitReady(ctx)

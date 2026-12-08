@@ -39,7 +39,7 @@ Commands:
 	SEND aid_code\n
 	QUIT\n
 
-Enter and Function keys are represented as @E and @1 through @24 respectively as
+Enter and Function keys are represented as @E and @1-9 through @a-o respectively as
 defined in the IBM documentation at the following location:
 
 https://www.ibm.com/docs/en/personal-communications/16.0.0?topic=mnemonics-general
@@ -281,7 +281,7 @@ func handleSendCommand(c net.Conn, s *go5250.Screen, args []string) {
 	time.Sleep(time.Duration(*argDelay) * time.Millisecond)
 	ctx, cancel := context.WithTimeout(context.Background(), aidWaitTimeout)
 	defer cancel()
-	if err := s.SendAndWait(ctx, aid); err != nil {
+	if err := s.Send(ctx, aid); err != nil {
 		log.Println("ERROR: failed to send AID", err)
 		c.Write([]byte("ERROR: failed to send AID: " + err.Error() + "\n"))
 		return
