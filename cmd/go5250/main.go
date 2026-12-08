@@ -18,11 +18,12 @@ import (
 )
 
 var (
-	argSystem  = flag.String("system", "", "The system to connect to as host:port")
-	argPort    = flag.Int("port", 4000, "Port number to listen on")
-	argDelay   = flag.Int("delay", 25, "Milliseconds of delay between actions")
-	argDebug   = flag.Bool("debug", false, "Enable debug logging")
-	argVersion = flag.Bool("version", false, "Print version and exit")
+	argSystem      = flag.String("system", "", "The system to connect to as host:port")
+	argPort        = flag.Int("port", 4000, "Port number to listen on")
+	argDelay       = flag.Int("delay", 25, "Milliseconds of delay between actions")
+	argIdleTimeout = flag.Duration("idle-timeout", 5*time.Minute, "Disconnect clients after this much inactivity")
+	argDebug       = flag.Bool("debug", false, "Enable debug logging")
+	argVersion     = flag.Bool("version", false, "Print version and exit")
 )
 
 var version = "dev"
@@ -106,6 +107,9 @@ func main() {
 	if *argDelay < 10 {
 		log.Fatalln("ERROR: delay argument must be a positive integer of 10ms or greater")
 	}
+	if *argIdleTimeout <= 0 {
+		log.Fatalln("ERROR: idle-timeout must be positive")
+	}
 
 	// Handle Ctrl+C (interrupt signal) to gracefully shut down the server
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -158,6 +162,8 @@ func handleConnection(c net.Conn, host string, port int) {
 	defer close(readDone)
 	reads := readClientLines(c, readDone)
 	sessionDone := s.Done()
+	idleTimer := time.NewTimer(*argIdleTimeout)
+	defer idleTimer.Stop()
 
 	for {
 		if *argDebug {
@@ -175,6 +181,12 @@ func handleConnection(c net.Conn, host string, port int) {
 		case err := <-sessionDone:
 			reportSessionError(c, err)
 			return
+		case <-idleTimer.C:
+			log.Printf("Client %s disconnected after idle timeout\n", c.RemoteAddr())
+			if _, err := c.Write([]byte("ERROR: idle timeout\n")); err != nil {
+				log.Printf("ERROR: report idle timeout to %s: %v", c.RemoteAddr(), err)
+			}
+			return
 		}
 
 		// Make sure there was no race condition with sessionDone and a read from the client
@@ -189,9 +201,12 @@ func handleConnection(c net.Conn, host string, port int) {
 			break
 		}
 
+		stopTimer(idleTimer)
+
 		data := strings.Split(strings.TrimRight(netData, "\n"), " ")
 		if len(data) == 0 {
 			log.Printf("ERROR: Invalid command received: %s\n", netData)
+			idleTimer.Reset(*argIdleTimeout)
 			continue
 		}
 
@@ -201,18 +216,25 @@ func handleConnection(c net.Conn, host string, port int) {
 		switch cmd {
 		case "GET":
 			handleGetCommand(c, s, args)
-			continue
 		case "SET":
 			handleSetCommand(c, s, args)
-			continue
 		case "SEND":
 			handleSendCommand(c, s, args)
-			continue
 		case "QUIT":
 			c.Write([]byte("OK: Goodbye\n"))
 			return
 		default:
 			c.Write([]byte("ERROR: Unknown Command\n"))
+		}
+		idleTimer.Reset(*argIdleTimeout)
+	}
+}
+
+func stopTimer(timer *time.Timer) {
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
 		}
 	}
 }

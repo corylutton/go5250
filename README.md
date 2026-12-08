@@ -26,12 +26,18 @@ five-second timeout, and an upstream session failure is reported to the client.
 
 Available flags:
 
-| Flag      | Default | Meaning                                                         |
-| --------- | ------- | --------------------------------------------------------------- |
-| `-system` |         | Required upstream IBM 5250 address in `host:port` form          |
-| `-port`   | `4000`  | Local TCP port on which to listen                               |
-| `-delay`  | `25`    | Milliseconds to wait before sending an AID key; minimum is 10   |
-| `-debug`  | `false` | Log the current 5250 screen before waiting for each command     |
+| Flag            | Default | Meaning                                                   |
+| --------------- | ------- | --------------------------------------------------------- |
+| `-system`       |         | Required upstream IBM 5250 address in `host:port` form    |
+| `-port`         | `4000`  | Local TCP port on which to listen                         |
+| `-delay`        | `25`    | Milliseconds before sending an AID key; minimum is 10     |
+| `-idle-timeout` | `5m`    | Disconnect a client after this much inactivity            |
+| `-debug`        | `false` | Log the current 5250 screen before each client command   |
+
+The idle timer resets after each completed client command. It is paused while a
+command is being processed, so the host's wait for a new input invitation does
+not count as client inactivity. The timeout value must be a positive Go
+duration such as `30s`, `5m`, or `1h`.
 
 To build a standalone executable:
 
@@ -119,8 +125,8 @@ store and verifies the hostname; there is no plaintext or insecure-certificate
 fallback. Connection, incomplete-screen, unsupported-command, and output
 failures produce an error and a nonzero exit status.
 
-In VS Code, install the Go extension, select **PUB400 sign-in screen (no login)**
-in Run and Debug, and press F5. Output appears in the integrated terminal.
+In VS Code, install the Go extension, select **Pub400** in Run and Debug, and
+press F5. Output appears in the integrated terminal.
 The launch configuration inherits VS Code's environment; optional overrides can
 also be placed in its `env` object. There is no need to store credentials in the
 workspace or launch configuration.
@@ -166,16 +172,16 @@ updated with `SetField`; values use IBM code page 037 text. `Field` exposes
 and display-attribute helpers. Recognized Field Control Words are retained in
 `ControlWords`, but only metadata that does not require byte-transparent input
 is currently applied.
-`Screen.Send(aid)` serializes modified fields for Read MDT or all input fields
-for Read Input, then sends the AID. Use the `AIDEnter`, `AIDF1` through `AIDF24`,
-and other `AID` constants to identify keys. It fails unless the session is active and
-the host has invited the workstation. Its cursor address comes from the
-Insert/Move Cursor order, defaulting to row 1, column 1 if neither was sent.
-`Screen.SendAt(row, col, aid)` sets the 1-based cursor position before sending.
-`Screen.SendAndWait(ctx, aid)` and `Screen.SendAtAndWait(ctx, row, col, aid)`
-send and then wait for the next read invitation. The context bounds the wait,
-not the send; cancellation or timeout does not undo a successful send. A new
-invitation does not guarantee a changed screen or application-level success.
+`Screen.Send(ctx, aid)` serializes modified fields for Read MDT or all input
+fields for Read Input, sends the AID, and waits for the next read invitation.
+Use `AIDEnter`, `AIDF1` through `AIDF24`, and the other `AID` constants to
+identify keys. It fails unless the session is active and the host has invited
+the workstation. Its cursor address comes from the Insert/Move Cursor order,
+defaulting to row 1, column 1 if neither was sent.
+`Screen.SendAt(ctx, row, col, aid)` sets the 1-based cursor position before
+sending and waiting. For both methods, the context bounds the wait, not the
+send; cancellation or timeout does not undo a successful send. A new invitation
+does not guarantee a changed screen or application-level success.
 Serialize send/wait/edit sequences when sharing a screen across goroutines.
 Read MDT responses identify each modified field by its first data position,
 not the preceding display-attribute position.
@@ -254,9 +260,10 @@ EOR; it requires negotiation to have completed through `ReadRecord`.
 `EncodeGDS` builds an unescaped record for `WriteRecord`. The payload returned
 by `DecodeGDS` aliases its input.
 
-Run the application-specific interactive demo with
-`go run ./examples/demo hostname:23`. It performs a fixed login/menu workflow;
-review and adapt it before using it with another host.
+Run the minimal plaintext interactive-session demo with
+`go run ./examples/demo hostname:23`. It connects, waits for an initial display
+and read invitation, prints the screen once, and disconnects. It does not submit
+an AID or credentials.
 
 `Dial` applies a connection timeout; `DialContext` allows callers to control
 connection setup. Reads have no automatic timeout. To control read deadlines,
@@ -271,16 +278,16 @@ never returned as successes. One goroutine may read at a time; writes and
   NEW-ENVIRON negotiations for an IBM-3477-FC. `NewConnectionWithConfig`
   controls the terminal type and standard/user environment variables. IBM
   `IBMRSEED` request data is echoed as required by the enhanced handshake.
-- `Screen.Parse5250` and `Screen.Send` support only the subset above. Unsupported
-  extended fields/orders, byte-transparent field input, and other unimplemented
-  operations return
+- `Screen.Parse5250`, `Screen.Send`, and `Screen.SendAt` support only the subset
+  above. Unsupported extended fields/orders, byte-transparent field input, and
+  other unimplemented operations return
   `ErrUnsupported5250Operation`. Hosts requiring those features will fail
-  explicitly. The terminal type remains IBM-3477-FC, but its full capabilities
-  are not implemented; this is not a general-purpose emulator.
+  explicitly. The default terminal type is IBM-3477-FC, but its full
+  capabilities are not implemented; this is not a general-purpose emulator.
 - `IsReady` reflects the most recently processed host invitation. It cannot
   guarantee upstream availability between records; failed reads or writes are
-  surfaced as session errors. Direct concurrent access to the exported `Row`
-  and `Col` fields while `Run` is active is not synchronized; use
+  surfaced as session errors. Screen dimensions and state are private and
+  synchronized; use
   `InputFields()`, `Dimensions()`, `Cursor()`, `KeyboardUnlocked()`, and
   `MessageWaiting()` for safe snapshots.
 - Local `Screen.Write` does not send input or validate fields. Code page 037
