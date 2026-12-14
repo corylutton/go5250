@@ -17,9 +17,13 @@ const (
 	savedStateVersion   = 1
 	maxSavedFieldCount  = 256
 	maxControlWordCount = 32
-	maxSavedStateSize   = maxRecordSize - 12
+	// The unescaped GDS header is 10 bytes and the save envelope is 2.
+	maxSavedStateSize = maxRecordSize - 12
 )
 
+// RFC 1205 section 4.3 does not specify the screen-image representation.
+// This versioned, checksummed format is specific to go5250; restore expects
+// the server to return the image produced by this client.
 var savedStateMagic = [5]byte{'G', '5', '2', '5', 'S'}
 
 func encodeSavedState(state screenState) ([]byte, error) {
@@ -226,6 +230,8 @@ func decodeScreenBytes(data []byte) ([]rune, error) {
 	return []rune(string(decoded)), nil
 }
 
+// compressSavedBytes encodes literals as length + bytes and repeated runs as
+// 00 + count + byte. This is part of go5250's format, not a 5250 order.
 func compressSavedBytes(data []byte) []byte {
 	out := make([]byte, 0, len(data))
 	for offset := 0; offset < len(data); {

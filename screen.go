@@ -691,6 +691,9 @@ func (s *Screen) parse5250Locked(data []byte) error {
 	}
 	switch gds.OpCode {
 	case OPSave:
+		// RFC 1205 section 4.3 illustrates opcode 04 with payload 04 02
+		// (ESC, Save Immediate); the response is sent by processRecord.
+		// https://www.rfc-editor.org/rfc/rfc1205#section-4.3
 		if len(payload) != 2 || payload[0] != CmdESC || payload[1] != CmdSaveImmediate {
 			return fmt.Errorf("invalid 5250 save screen request: got %d payload bytes", len(payload))
 		}
@@ -901,6 +904,9 @@ func (s *Screen) processRecord(conn *Connection, data []byte, activeSession bool
 	pendingSave := append([]byte(nil), s.pendingSave...)
 	s.mu.Unlock()
 	if len(pendingSave) != 0 {
+		// The RFC 1205 section 4.3 response uses opcode 04, zero flags,
+		// and payload 04 12 followed by the screen image. WriteRecord
+		// handles Telnet IAC escaping and appends IAC EOR.
 		payload := append([]byte{CmdESC, savedScreenMarker}, pendingSave...)
 		response, err := EncodeGDS(0, OPSave, payload)
 		if err != nil {
@@ -1003,6 +1009,8 @@ func (s *Screen) readScreenImageLocked() ([]byte, error) {
 // restoreScreenLocked restores screen state encoded by a prior Save Screen
 // response. It must be called with the screen lock held.
 func (s *Screen) restoreScreenLocked(payload []byte) error {
+	// RFC 1205 section 4.3 shows opcode 05 carrying the saved 04 12
+	// payload, with no reply; a subsequent read command invites input.
 	if len(payload) < 2 {
 		return fmt.Errorf("invalid save envelope length %d", len(payload))
 	}
@@ -1014,6 +1022,7 @@ func (s *Screen) restoreScreenLocked(payload []byte) error {
 		return err
 	}
 	s.applyScreenStateLocked(state)
+	// A saved invitation is not a new invitation from the host.
 	s.invited = false
 	s.queryPending = false
 	s.pendingSave = nil

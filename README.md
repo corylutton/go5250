@@ -200,10 +200,11 @@ Save Screen Immediate requests are answered with zero GDS flags and a
 screen, display attributes, format table metadata, field values and modification
 history, cursor, keyboard, and outstanding-read state; repeated screen bytes are
 compressed. The state is self-contained in the packet rather than retained in a
-client-side cache. A Restore Screen record must return that packet unchanged
-from the server; it is validated and restored atomically. Restore itself does
-not grant a send invitation, so a subsequent host Invite/Read record is still
-required.
+client-side cache. The image encoding is specific to go5250, not defined by the
+save/restore example in [RFC 1205 section 4.3](https://www.rfc-editor.org/rfc/rfc1205#section-4.3).
+A Restore Screen record must return that packet unchanged from the server; it
+is validated and restored atomically. Restore itself does not grant a send
+invitation, so a subsequent host Invite/Read record is still required.
 
 `Screen.Write` and `Screen.ReadRange` use 1-based row and column positions.
 Parsed `Field.Row` and `Field.Col` coordinates are also 1-based;
