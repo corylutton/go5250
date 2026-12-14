@@ -195,11 +195,15 @@ Use `InputFields()` for a snapshot of field metadata while a session is running.
 fields or send data to the host.
 There is no application-level success acknowledgment for a sent input record;
 the next host record and transport errors determine the outcome.
-Save Screen Immediate requests are acknowledged with a bounded, versioned
-`04 12`-prefixed token associated with an in-memory snapshot. Saved states are session-local,
-limited to eight entries, and discarded on disconnect. Restore Screen requests
-resolve the returned token atomically; restoration does not itself grant a new
-read invitation, which must arrive in a subsequent host record.
+Save Screen Immediate requests are answered with zero GDS flags and a
+`04 12`-prefixed, bounded save-state packet. The packet contains the current
+screen, display attributes, format table metadata, field values and modification
+history, cursor, keyboard, and outstanding-read state; repeated screen bytes are
+compressed. The state is self-contained in the packet rather than retained in a
+client-side cache. A Restore Screen record must return that packet unchanged
+from the server; it is validated and restored atomically. Restore itself does
+not grant a send invitation, so a subsequent host Invite/Read record is still
+required.
 
 `Screen.Write` and `Screen.ReadRange` use 1-based row and column positions.
 Parsed `Field.Row` and `Field.Col` coordinates are also 1-based;

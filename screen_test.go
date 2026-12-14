@@ -113,29 +113,29 @@ func TestSaveScreenRequestAndResponse(t *testing.T) {
 	if err := screen.processRecord(conn, request, false); err != nil {
 		t.Fatal(err)
 	}
-	responseBytes := bytes.TrimPrefix(wire.output.Bytes(), negotiationResponse)
-	response, payload, err := DecodeGDS(responseBytes[:len(responseBytes)-2])
+	outgoing := splitWireRecords(t, wire.output.Bytes())
+	if len(outgoing) != 2 {
+		t.Fatalf("outgoing records = %d, want negotiation and save response", len(outgoing))
+	}
+	response, payload, err := DecodeGDS(outgoing[1])
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.Flags != gdsClientFlags || response.OpCode != OPSave || len(payload) != 18 {
+	if response.Flags != 0 || response.OpCode != OPSave || len(payload) <= 2 {
 		t.Fatalf("save response = %+v payload %x", response, payload)
 	}
 	if payload[0] != CmdESC || payload[1] != savedScreenMarker {
 		t.Fatalf("save response marker = %x", payload[:2])
 	}
+	saved, err := decodeSavedState(payload[2:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(saved, before) {
+		t.Fatalf("saved packet state does not match screen:\n got  %+v\n want %+v", saved, before)
+	}
 	screen.mu.RLock()
 	defer screen.mu.RUnlock()
-	if len(screen.savedScreens) != 1 {
-		t.Fatalf("saved screens = %d, want 1", len(screen.savedScreens))
-	}
-	saved := screen.savedScreens[0]
-	if !bytes.Equal(saved.token[:], payload[2:]) {
-		t.Fatalf("response token = %x, want %x", payload[2:], saved.token)
-	}
-	if !reflect.DeepEqual(saved.state, before) {
-		t.Fatal("saved state does not match screen")
-	}
 	after := screenState{
 		Row: screen.row, Col: screen.col,
 		Buffer:     append([]rune(nil), screen.buffer...),
@@ -144,7 +144,7 @@ func TestSaveScreenRequestAndResponse(t *testing.T) {
 		Address:    screen.address, Cursor: screen.cursor,
 		Displayed: screen.displayed, ReadPending: screen.readPending, Invited: screen.invited,
 		ReadCommand: screen.readCommand, KeyboardUnlocked: screen.keyboardUnlocked,
-		MessageWaiting: screen.messageWaiting, InputFields: cloneFields(screen.inputFields),
+		InputFields: cloneFields(screen.inputFields),
 	}
 	if !reflect.DeepEqual(after, before) {
 		t.Fatal("save request changed active screen state")
@@ -228,11 +228,11 @@ func (s *Screen) saveSnapshotForTest() screenState {
 		Address:    s.address, Cursor: s.cursor,
 		Displayed: s.displayed, ReadPending: s.readPending, Invited: s.invited,
 		ReadCommand: s.readCommand, KeyboardUnlocked: s.keyboardUnlocked,
-		MessageWaiting: s.messageWaiting, InputFields: cloneFields(s.inputFields),
+		InputFields: cloneFields(s.inputFields),
 	}
 }
 
-func TestSaveScreenRequestValidationAndBounds(t *testing.T) {
+func TestSaveScreenRequestValidation(t *testing.T) {
 	screen := NewScreen()
 	for _, payload := range [][]byte{
 		nil, {CmdESC}, {CmdWriteDisplay, CmdSaveImmediate},
@@ -243,34 +243,29 @@ func TestSaveScreenRequestValidationAndBounds(t *testing.T) {
 			t.Fatalf("invalid save request %x unexpectedly accepted", payload)
 		}
 	}
-	for range maxSavedScreens + 3 {
-		request := screenRecord(t, OPSave, []byte{CmdESC, CmdSaveImmediate})
+	request := screenRecord(t, OPSave, []byte{CmdESC, CmdSaveImmediate})
+	for range 11 {
 		if err := screen.Parse5250(request); err != nil {
 			t.Fatal(err)
 		}
-	}
-	screen.mu.RLock()
-	defer screen.mu.RUnlock()
-	if len(screen.savedScreens) != maxSavedScreens {
-		t.Fatalf("saved screens = %d, want %d", len(screen.savedScreens), maxSavedScreens)
-	}
-	if screen.savedScreens[0].token[15] != 4 {
-		t.Fatalf("oldest retained token = %x", screen.savedScreens[0].token)
+		if _, err := decodeSavedState(screen.pendingSave); err != nil {
+			t.Fatalf("pending save state: %v", err)
+		}
 	}
 }
 
-func TestDisconnectDiscardsSavedScreens(t *testing.T) {
+func TestDisconnectDiscardsPendingSave(t *testing.T) {
 	screen := NewScreen()
 	if err := screen.Parse5250(screenRecord(t, OPSave, []byte{CmdESC, CmdSaveImmediate})); err != nil {
 		t.Fatal(err)
 	}
-	if len(screen.savedScreens) != 1 {
-		t.Fatal("save request did not retain state")
+	if len(screen.pendingSave) == 0 {
+		t.Fatal("save request did not retain a pending response")
 	}
 	if err := screen.Disconnect(); err != nil {
 		t.Fatal(err)
 	}
-	if len(screen.savedScreens) != 0 || len(screen.pendingSave) != 0 || screen.saveSequence != 0 {
+	if len(screen.pendingSave) != 0 {
 		t.Fatal("disconnect retained save state")
 	}
 }
@@ -299,7 +294,7 @@ func TestRestoreScreenRestoresSnapshotWithoutInvitation(t *testing.T) {
 		t.Fatal(err)
 	}
 	screen.mu.RLock()
-	token := append([]byte{CmdESC, savedScreenMarker}, screen.savedScreens[0].token[:]...)
+	restorePayload := append([]byte{CmdESC, savedScreenMarker}, screen.pendingSave...)
 	screen.mu.RUnlock()
 
 	screen.buffer[0] = 'Z'
@@ -316,42 +311,50 @@ func TestRestoreScreenRestoresSnapshotWithoutInvitation(t *testing.T) {
 	screen.keyboardUnlocked = false
 	screen.messageWaiting = false
 
-	if err := screen.Parse5250(screenRecord(t, OPRestore, token)); err != nil {
+	if err := screen.Parse5250(screenRecord(t, OPRestore, restorePayload)); err != nil {
 		t.Fatal(err)
 	}
 	after := screen.saveSnapshotForTest()
 	want := before
-	want.ReadPending = false
 	want.Invited = false
-	want.ReadCommand = 0
 	if !reflect.DeepEqual(after, want) {
 		t.Fatal("restored screen did not match saved state")
 	}
 	if screen.IsReady() {
 		t.Fatal("restore alone marked screen ready")
 	}
+	if screen.MessageWaiting() {
+		t.Fatal("restore incorrectly restored the message-light state")
+	}
 }
 
-func TestRestoreScreenRejectsInvalidTokenAtomically(t *testing.T) {
+func TestRestoreScreenRejectsInvalidPayloadAtomically(t *testing.T) {
 	screen := NewScreen()
 	if err := screen.Parse5250(screenRecord(t, OPSave, []byte{CmdESC, CmdSaveImmediate})); err != nil {
 		t.Fatal(err)
 	}
+	screen.mu.RLock()
+	valid := append([]byte{CmdESC, savedScreenMarker}, screen.pendingSave...)
+	screen.mu.RUnlock()
 	screen.buffer[0] = 'Z'
 	before := screen.saveSnapshotForTest()
+	corrupt := append([]byte(nil), valid...)
+	corrupt[len(corrupt)-1] ^= 0xff
 	tests := []struct {
-		name  string
-		token []byte
+		name    string
+		payload []byte
 	}{
 		{"empty", nil},
 		{"short", []byte("short")},
 		{"long", bytes.Repeat([]byte{1}, 19)},
 		{"marker", append([]byte{CmdESC, 0x13}, bytes.Repeat([]byte{1}, 16)...)},
-		{"unknown", append([]byte{CmdESC, savedScreenMarker}, bytes.Repeat([]byte{1}, 16)...)},
+		{"truncated state", valid[:len(valid)-5]},
+		{"corrupt state", corrupt},
+		{"trailing state", append(append([]byte(nil), valid...), 0)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := screen.Parse5250(screenRecord(t, OPRestore, tt.token))
+			err := screen.Parse5250(screenRecord(t, OPRestore, tt.payload))
 			if err == nil || !strings.Contains(err.Error(), "restore 5250 screen") {
 				t.Fatalf("restore = %v, want restore error", err)
 			}
@@ -384,14 +387,21 @@ func TestRestoreThenReadInvitation(t *testing.T) {
 
 	saveRequest := screenRecord(t, OPSave, []byte{CmdESC, CmdSaveImmediate})
 	wire.push(screenRecordWire(t, saveRequest))
-	var token []byte
+	var restorePayload []byte
 	deadline := time.After(time.Second)
-	for len(token) == 0 {
-		screen.mu.RLock()
-		if len(screen.savedScreens) != 0 {
-			token = append([]byte{CmdESC, savedScreenMarker}, screen.savedScreens[0].token[:]...)
+	for len(restorePayload) == 0 {
+		stream := wire.written()
+		if len(stream) > len(negotiationResponse) {
+			outgoing := splitWireRecords(t, stream)
+			header, payload, err := DecodeGDS(outgoing[len(outgoing)-1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if header.Flags != 0 || header.OpCode != OPSave {
+				t.Fatalf("save response header = %+v", header)
+			}
+			restorePayload = append([]byte(nil), payload...)
 		}
-		screen.mu.RUnlock()
 		select {
 		case <-deadline:
 			t.Fatal("save state not created")
@@ -420,7 +430,7 @@ func TestRestoreThenReadInvitation(t *testing.T) {
 		payload[0] != 1 || payload[1] != 2 || payload[2] != AIDF12 {
 		t.Fatalf("F12 record = %x, want cursor 1,2 and AID F12", payload)
 	}
-	wire.push(screenRecordWire(t, screenRecord(t, OPRestore, token)))
+	wire.push(screenRecordWire(t, screenRecord(t, OPRestore, restorePayload)))
 	time.Sleep(10 * time.Millisecond)
 	if screen.IsReady() {
 		t.Fatal("restore marked screen ready without a read invitation")
