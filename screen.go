@@ -904,11 +904,11 @@ func (s *Screen) processRecord(conn *Connection, data []byte, activeSession bool
 	pendingSave := append([]byte(nil), s.pendingSave...)
 	s.mu.Unlock()
 	if len(pendingSave) != 0 {
-		// The RFC 1205 section 4.3 response uses opcode 04, zero flags,
-		// and payload 04 12 followed by the screen image. WriteRecord
-		// handles Telnet IAC escaping and appends IAC EOR.
+		// The response carries opcode 04, client flags, and payload 04 12
+		// followed by the screen image. WriteRecord handles Telnet IAC
+		// escaping and appends IAC EOR.
 		payload := append([]byte{CmdESC, savedScreenMarker}, pendingSave...)
-		response, err := EncodeGDS(0, OPSave, payload)
+		response, err := EncodeGDS(gdsClientFlags, OPSave, payload)
 		if err != nil {
 			return err
 		}

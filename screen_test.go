@@ -121,7 +121,7 @@ func TestSaveScreenRequestAndResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if response.Flags != 0 || response.OpCode != OPSave || len(payload) <= 2 {
+	if response.Flags != gdsClientFlags || response.OpCode != OPSave || len(payload) <= 2 {
 		t.Fatalf("save response = %+v payload %x", response, payload)
 	}
 	if payload[0] != CmdESC || payload[1] != savedScreenMarker {
@@ -397,7 +397,7 @@ func TestRestoreThenReadInvitation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if header.Flags != 0 || header.OpCode != OPSave {
+			if header.Flags != gdsClientFlags || header.OpCode != OPSave {
 				t.Fatalf("save response header = %+v", header)
 			}
 			restorePayload = append([]byte(nil), payload...)
@@ -870,6 +870,174 @@ func TestDisplayEraseToAddressCaptureSequence(t *testing.T) {
 	}
 }
 
+func TestPopupSaveRestoreLifecycle(t *testing.T) {
+	wire := newLiveFixtureConn()
+	screen := NewScreen()
+	runDone := make(chan error, 1)
+	go func() { runDone <- screen.Run(NewConnection(wire)) }()
+	t.Cleanup(func() {
+		_ = wire.Close()
+		<-runDone
+	})
+
+	initial := popupBaseRecord(t)
+	wire.push(append(append([]byte(nil), negotiation...), screenRecordWire(t, initial)...))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := screen.WaitReady(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := screen.ReadRange(2, 2, 10); got != "BACKGROUND" {
+		t.Fatalf("initial screen = %q", got)
+	}
+
+	f4Result := make(chan error, 1)
+	go func() { f4Result <- screen.Send(ctx, AIDF4) }()
+	for screen.IsReady() {
+		select {
+		case <-ctx.Done():
+			t.Fatal("F4 did not consume invitation")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	wire.push(screenRecordWire(t, screenRecord(t, OPSave, []byte{CmdESC, CmdSaveImmediate})))
+	var savePayload []byte
+	for len(savePayload) == 0 {
+		records := splitWireRecords(t, wire.written())
+		if len(records) >= 3 {
+			header, payload, err := DecodeGDS(records[len(records)-1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if header.OpCode != OPSave || header.Flags != gdsClientFlags {
+				t.Fatalf("save response header = %+v", header)
+			}
+			savePayload = append([]byte(nil), payload...)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("save response not sent")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	wire.push(screenRecordWire(t, popupWindowRecord(t)))
+	select {
+	case err := <-f4Result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("popup invitation not received")
+	}
+	if rows, cols := screen.Dimensions(); rows != 27 || cols != 132 {
+		t.Fatalf("popup dimensions = %dx%d", rows, cols)
+	}
+	if got := screen.ReadRange(4, 4, 6); got != "SELECT" {
+		t.Fatalf("popup text = %q", got)
+	}
+	fields := screen.InputFields()
+	if len(fields) != 1 || fields[0].Row != 5 || fields[0].Col != 4 {
+		t.Fatalf("popup fields = %+v", fields)
+	}
+
+	f12Result := make(chan error, 1)
+	go func() { f12Result <- screen.Send(ctx, AIDF12) }()
+	for screen.IsReady() {
+		select {
+		case <-ctx.Done():
+			t.Fatal("F12 did not consume invitation")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	restore := screenRecord(t, OPRestore, savePayload)
+	returnDisplay := []byte{CmdESC, CmdWriteDisplay, 0, 0x28,
+		OCSetBufferAddress, 2, 2}
+	returnDisplay = append(returnDisplay, displayText(t, "BACKGROUND")...)
+	returnDisplay = append(returnDisplay, CmdESC, CmdReadMDT, 0, 0)
+	closeStream := append(screenRecordWire(t, screenRecord(t, OPOutput, []byte{CmdESC, CmdClearUnit})), screenRecordWire(t, restore)...)
+	closeStream = append(closeStream, screenRecordWire(t, screenRecord(t, OPInvite, returnDisplay))...)
+	wire.push(closeStream)
+	select {
+	case err := <-f12Result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal("screen was not ready after restore")
+	}
+	if rows, cols := screen.Dimensions(); rows != 24 || cols != 80 {
+		t.Fatalf("restored dimensions = %dx%d", rows, cols)
+	}
+	if got := screen.ReadRange(2, 2, 10); got != "BACKGROUND" {
+		t.Fatalf("restored screen = %q", got)
+	}
+	if len(screen.InputFields()) != 1 {
+		t.Fatalf("restored fields = %+v", screen.InputFields())
+	}
+
+	outgoing := splitWireRecords(t, wire.written())
+	aid, payload, err := DecodeGDS(outgoing[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aid.OpCode != OPPutGet || len(payload) < 3 || payload[2] != AIDF4 {
+		t.Fatalf("F4 request = %+v payload %x", aid, payload)
+	}
+	aid, payload, err = DecodeGDS(outgoing[len(outgoing)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if aid.OpCode != OPPutGet || len(payload) < 3 || payload[2] != AIDF12 {
+		t.Fatalf("F12 request = %+v payload %x", aid, payload)
+	}
+}
+
+func popupBaseRecord(t *testing.T) []byte {
+	t.Helper()
+	payload := []byte{
+		CmdESC, CmdClearUnit,
+		CmdESC, CmdWriteDisplay, 0, 0x20,
+		OCInsertCursor, 2, 2,
+		OCSetBufferAddress, 2, 2,
+	}
+	payload = append(payload, displayText(t, "BACKGROUND")...)
+	payload = append(payload,
+		OCSetBufferAddress, 3, 2,
+		OCStartField, 0x40, 0x20, 0x24, 0, 4,
+	)
+	payload = append(payload, displayText(t, "BASE")...)
+	payload = append(payload, CmdESC, CmdReadMDT, 0, 0)
+	return screenRecord(t, OPInvite, payload)
+}
+
+func popupWindowRecord(t *testing.T) []byte {
+	t.Helper()
+	payload := []byte{
+		CmdESC, CmdClearUnitAlternate, 0,
+		CmdESC, CmdWriteDisplay, 0, 0x20,
+		OCStartHeader, 0,
+		OCSetBufferAddress, 2, 4,
+		OCWriteDisplayField, 0, 22,
+		0xd9, 0x51, 0x80, 0, 0, 8, 24,
+		0x0d, 0x01, 0x80, 0x29, 0x29,
+		0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40, 0x40,
+		OCSetBufferAddress, 4, 4,
+	}
+	payload = append(payload, displayText(t, "SELECT")...)
+	payload = append(payload,
+		OCSetBufferAddress, 5, 3,
+		OCStartField, 0x40, 0x20, 0x24, 0, 8,
+	)
+	payload = append(payload, displayText(t, "CHOICE  ")...)
+	payload = append(payload, OCMoveCursor, 5, 4, CmdESC, CmdReadMDT, 0, 0)
+	return screenRecord(t, OPInvite, payload)
+}
+
 func TestParseDisplayFailureIsAtomic(t *testing.T) {
 	tests := []struct {
 		name string
@@ -896,6 +1064,11 @@ func TestParseDisplayFailureIsAtomic(t *testing.T) {
 		{"selective erase", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCEraseAddress, 1, 1, 2, 1}, ErrUnsupported5250Operation},
 		{"truncated field control word", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCStartField, 0x40, 0, 0x82}, io.ErrUnexpectedEOF},
 		{"unknown field control word", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCStartField, 0x40, 0, 0x83}, ErrUnsupported5250Operation},
+		{"truncated write display field", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCWriteDisplayField, 0}, io.ErrUnexpectedEOF},
+		{"short write display field", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCWriteDisplayField, 0, 3, 0xd9, 0x51}, nil},
+		{"invalid write display field class", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCWriteDisplayField, 0, 9, 0xd8, 0x51, 0, 0, 0, 1, 1}, ErrUnsupported5250Operation},
+		{"invalid write display field type", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCWriteDisplayField, 0, 9, 0xd9, 0x50, 0, 0, 0, 1, 1}, ErrUnsupported5250Operation},
+		{"short create window field", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCWriteDisplayField, 0, 5, 0xd9, 0x51, 0}, nil},
 		{"command after read", []byte{CmdESC, CmdReadMDT, 0, 0, CmdESC, CmdClearUnit}, nil},
 	}
 	for _, tt := range tests {

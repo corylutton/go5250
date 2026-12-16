@@ -266,6 +266,10 @@ func (p *displayParser) writeDisplay() error {
 			if err := p.eraseToAddress(); err != nil {
 				return err
 			}
+		case OCWriteDisplayField:
+			if err := p.writeDisplayField(); err != nil {
+				return err
+			}
 		case OCRepeatAddress:
 			repeat, err := p.take(3)
 			if err != nil {
@@ -293,6 +297,33 @@ func (p *displayParser) writeDisplay() error {
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+func (p *displayParser) writeDisplayField() error {
+	lengthBytes, err := p.take(2)
+	if err != nil {
+		return err
+	}
+	length := int(binary.BigEndian.Uint16(lengthBytes))
+	if length < 4 {
+		return fmt.Errorf("invalid 5250 write display field length %d", length)
+	}
+	data, err := p.take(length - 2)
+	if err != nil {
+		return err
+	}
+	if data[0] != 0xd9 {
+		return fmt.Errorf("%w: write display field class 0x%02x", ErrUnsupported5250Operation, data[0])
+	}
+	if data[1] != 0x51 {
+		return fmt.Errorf("%w: write display field type 0x%02x", ErrUnsupported5250Operation, data[1])
+	}
+	// Create Window is GUI presentation metadata. The screen image and fields
+	// are still carried by the surrounding display orders.
+	if len(data) < 7 {
+		return fmt.Errorf("invalid 5250 create window field length %d", length)
 	}
 	return nil
 }

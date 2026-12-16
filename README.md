@@ -195,7 +195,7 @@ Use `InputFields()` for a snapshot of field metadata while a session is running.
 fields or send data to the host.
 There is no application-level success acknowledgment for a sent input record;
 the next host record and transport errors determine the outcome.
-Save Screen Immediate requests are answered with zero GDS flags and a
+Save Screen Immediate requests are answered with client GDS flags and a
 `04 12`-prefixed, bounded save-state packet. The packet contains the current
 screen, display attributes, format table metadata, field values and modification
 history, cursor, keyboard, and outstanding-read state; repeated screen bytes are
@@ -217,10 +217,13 @@ original positions.
 GDS display-flow records and the startup/configuration flow record are decoded
 separately; startup records are accepted without mutating display state.
 The implemented display subset includes Clear Unit, Write Display, Start of
-Header, Set Buffer Address, Insert/Move Cursor, Repeat to Address, basic Start
-Field, terminal Read MDT/Read MDT Alternate/Read Input commands, Read Screen
-Immediate, and Cancel Invite, carried in Output, Put/Get, Invite, Save,
-Restore, and Read Screen records. Text uses IBM code page 037. Malformed
+Header, Set Buffer Address, Insert/Move Cursor, Repeat to Address, Create
+Window Write to Display Structured Fields, basic Start Field, terminal Read
+MDT/Read MDT Alternate/Read Input commands, Read Screen Immediate, and Cancel
+Invite, carried in Output, Put/Get, Invite, Save, Restore, and Read Screen
+records. Create Window is accepted as GUI presentation metadata; surrounding
+display orders provide the visible screen and input fields. Text uses IBM code
+page 037. Malformed
 lengths/addresses and unsupported commands fail without committing partial
 record changes.
 
