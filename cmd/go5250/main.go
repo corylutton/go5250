@@ -40,7 +40,7 @@ Commands:
 
 	GET row col length\n
 	SET row col text\n
-	SEND aid_code\n
+	SEND row col aid_code\n
 	QUIT\n
 
 Enter and Function keys are represented as @E and @1-9 through @a-o respectively as
@@ -292,11 +292,21 @@ func handleSetCommand(c net.Conn, s *go5250.Screen, args []string) {
 }
 
 func handleSendCommand(c net.Conn, s *go5250.Screen, args []string) {
-	if len(args) < 1 {
+	if len(args) < 3 {
 		c.Write([]byte("ERROR: wrong arguments\n"))
 		return
 	}
-	aid, ok := aidmap[args[0]]
+	row, err := strconv.Atoi(args[0])
+	if err != nil || row < 0 || row > 27 {
+		c.Write([]byte("ERROR: incorrect row\n"))
+		return
+	}
+	col, err := strconv.Atoi(args[1])
+	if err != nil || col < 0 || col > 132 {
+		c.Write([]byte("ERROR: incorrect col\n"))
+		return
+	}
+	aid, ok := aidmap[args[2]]
 	if !ok {
 		c.Write([]byte("ERROR: unknown AID\n"))
 		return
@@ -306,7 +316,12 @@ func handleSendCommand(c net.Conn, s *go5250.Screen, args []string) {
 	time.Sleep(time.Duration(*argDelay) * time.Millisecond)
 	ctx, cancel := context.WithTimeout(context.Background(), aidWaitTimeout)
 	defer cancel()
-	if err := s.Send(ctx, aid); err != nil {
+	if row == 0 || col == 0 {
+		err = s.Send(ctx, aid)
+	} else {
+		err = s.SendAt(ctx, row, col, aid)
+	}
+	if err != nil {
 		log.Println("ERROR: failed to send AID", err)
 		c.Write([]byte("ERROR: failed to send AID: " + err.Error() + "\n"))
 		return
