@@ -43,41 +43,12 @@ Commands:
 	SEND row col aid_code\n
 	QUIT\n
 
-Enter and Function keys are represented as @E and @1-9 through @a-o respectively as
-defined in the IBM documentation at the following location:
+Attention keys use IBM Personal Communications mnemonics.
 
 https://www.ibm.com/docs/en/personal-communications/16.0.0?topic=mnemonics-general
 
 ===============================================================================
 `
-
-var aidmap = map[string]byte{
-	"@E": go5250.AIDEnter,
-	"@1": go5250.AIDF1,
-	"@2": go5250.AIDF2,
-	"@3": go5250.AIDF3,
-	"@4": go5250.AIDF4,
-	"@5": go5250.AIDF5,
-	"@6": go5250.AIDF6,
-	"@7": go5250.AIDF7,
-	"@8": go5250.AIDF8,
-	"@9": go5250.AIDF9,
-	"@a": go5250.AIDF10,
-	"@b": go5250.AIDF11,
-	"@c": go5250.AIDF12,
-	"@d": go5250.AIDF13,
-	"@e": go5250.AIDF14,
-	"@f": go5250.AIDF15,
-	"@g": go5250.AIDF16,
-	"@h": go5250.AIDF17,
-	"@i": go5250.AIDF18,
-	"@j": go5250.AIDF19,
-	"@k": go5250.AIDF20,
-	"@l": go5250.AIDF21,
-	"@m": go5250.AIDF22,
-	"@n": go5250.AIDF23,
-	"@o": go5250.AIDF24,
-}
 
 const aidWaitTimeout = 15 * time.Second
 
@@ -296,17 +267,24 @@ func handleSendCommand(c net.Conn, s *go5250.Screen, args []string) {
 		c.Write([]byte("ERROR: wrong arguments\n"))
 		return
 	}
+
+	rows, cols := s.Dimensions()
 	row, err := strconv.Atoi(args[0])
-	if err != nil || row < 0 || row > 27 {
+	if err != nil || row < 0 || row > rows {
 		c.Write([]byte("ERROR: incorrect row\n"))
 		return
 	}
 	col, err := strconv.Atoi(args[1])
-	if err != nil || col < 0 || col > 132 {
+	if err != nil || col < 0 || col > cols {
 		c.Write([]byte("ERROR: incorrect col\n"))
 		return
 	}
-	aid, ok := aidmap[args[2]]
+	if (row == 0) != (col == 0) {
+		c.Write([]byte("ERROR: row and col must both be zero or both be positive\n"))
+		return
+	}
+
+	aid, ok := go5250.GetAID(args[2])
 	if !ok {
 		c.Write([]byte("ERROR: unknown AID\n"))
 		return

@@ -65,7 +65,7 @@ field, not the preceding display-attribute position.
 | ------- | ----------- | ---------------- |
 | `GET row col length` | Read a fixed number of characters from the screen | The requested text, followed by `\n` |
 | `SET row col text` | Set an existing writable input field | `OK` |
-| `SEND aid` | Send an attention key and wait for the next host invitation | `OK` |
+| `SEND [row col] aid` | Optionally position the cursor, then send an attention mnemonic | `OK` |
 | `QUIT` | Close the client session | `OK: Goodbye` |
 
 For example:
@@ -73,23 +73,37 @@ For example:
 ```text
 SET 3 10 MYUSER
 SET 4 10 MYPASSWORD
-SEND @E
+SEND 0 0 @E
+SEND @u
 GET 1 1 80
 QUIT
 ```
 
-The supported AID mnemonics are:
+The supported AID mnemonics are case-sensitive:
 
 | Key | Mnemonic |
 | --- | -------- |
+| Clear | `@C` |
 | Enter | `@E` |
+| Help | `@H` |
+| Page Up / Roll Down | `@u` |
+| Page Down / Roll Up | `@v` |
+| PA1-PA3 | `@x`, `@y`, `@z` |
+| Print | `@P` |
 | F1-F9 | `@1` through `@9` |
 | F10-F24 | `@a` through `@o` |
 
-`SEND` waits up to 15 seconds for the next host read invitation. The AID is
-already transmitted when the wait begins, so a timeout does not mean the host
-action was rolled back. A new invitation also does not, by itself, prove that
-the application accepted the input.
+The roll mnemonics `@A@u` (Roll Up) and `@A@v` (Roll Down) are also accepted.
+Page Up maps to the Roll Down AID (`0xF4`), and Page Down maps to the Roll Up
+AID (`0xF5`).
+
+For AID mnemonics, `SEND` waits up to 15 seconds for the next host read
+invitation. The AID is already transmitted
+when the wait begins, so a timeout does not mean the host action was rolled
+back. A new invitation also does not, by itself, prove that the application
+accepted the input. `SEND row col ...` accepts positive one-based coordinates,
+or `0 0` to use the current cursor position. The coordinate pair may also be
+omitted, as in `SEND @E`, to use the current cursor position directly.
 
 Command errors begin with `ERROR:`. The bridge currently supports the same
 limited 5250 display and input subset as the library: arbitrary host screens
@@ -172,6 +186,12 @@ updated with `SetField`; values use IBM code page 037 text. `Field` exposes
 and display-attribute helpers. Recognized Field Control Words are retained in
 `ControlWords`, but only metadata that does not require byte-transparent input
 is currently applied.
+`Screen.SetCursor(row, col)` positions the cursor without transmitting data.
+Use `GetAID` for mnemonics that produce wire-level 5250 AID bytes.
+`Screen.ErrorLine()` returns the current terminal error line received through
+the 5250 Write Error command. A subsequent normal display write clears it.
+Terminal error lines are kept separate from application screen text and parsed
+input fields.
 `Screen.Send(ctx, aid)` serializes modified fields for Read MDT or all input
 fields for Read Input, sends the AID, and waits for the next read invitation.
 Use `AIDEnter`, `AIDF1` through `AIDF24`, and the other `AID` constants to

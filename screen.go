@@ -20,8 +20,8 @@ const (
 	AIDClear     byte = 0xBD
 	AIDEnter     byte = 0xF1
 	AIDHelp      byte = 0xF3
-	AIDRollUp    byte = 0xF4
-	AIDRollDown  byte = 0xF5
+	AIDRollDown  byte = 0xF4
+	AIDRollUp    byte = 0xF5
 	AIDRollLeft  byte = 0xD9
 	AIDRollRight byte = 0xDA
 	AIDPrint     byte = 0xF6
@@ -49,7 +49,51 @@ const (
 	AIDF22       byte = 0xBA
 	AIDF23       byte = 0xBB
 	AIDF24       byte = 0xBC
+
+	AIDPageUp   = AIDRollDown
+	AIDPageDown = AIDRollUp
 )
+
+var aidMnemonics = map[string]byte{
+	"@C":   AIDClear,
+	"@E":   AIDEnter,
+	"@H":   AIDHelp,
+	"@P":   AIDPrint,
+	"@1":   AIDF1,
+	"@2":   AIDF2,
+	"@3":   AIDF3,
+	"@4":   AIDF4,
+	"@5":   AIDF5,
+	"@6":   AIDF6,
+	"@7":   AIDF7,
+	"@8":   AIDF8,
+	"@9":   AIDF9,
+	"@a":   AIDF10,
+	"@b":   AIDF11,
+	"@c":   AIDF12,
+	"@d":   AIDF13,
+	"@e":   AIDF14,
+	"@f":   AIDF15,
+	"@g":   AIDF16,
+	"@h":   AIDF17,
+	"@i":   AIDF18,
+	"@j":   AIDF19,
+	"@k":   AIDF20,
+	"@l":   AIDF21,
+	"@m":   AIDF22,
+	"@n":   AIDF23,
+	"@o":   AIDF24,
+	"@u":   AIDPageUp,
+	"@v":   AIDPageDown,
+	"@A@u": AIDRollUp,
+	"@A@v": AIDRollDown,
+}
+
+// GetAID resolves an IBM mnemonic that produces a 5250 AID byte.
+func GetAID(key string) (byte, bool) {
+	aid, ok := aidMnemonics[key]
+	return aid, ok
+}
 
 const (
 	OPNone          = 0x00
@@ -118,6 +162,8 @@ type Screen struct {
 	readCommand       byte
 	keyboardUnlocked  bool
 	messageWaiting    bool
+	errorLine         []rune
+	errorAttributes   []byte
 	queryPending      bool
 	pendingSave       []byte
 	pendingReadScreen []byte
@@ -196,6 +242,7 @@ func (s *Screen) Disconnect() error {
 	return s.disconnect(nil)
 }
 
+// disconnect closes the connection if it matches the expected connection and clears the local screen state.
 func (s *Screen) disconnect(expected *Connection) error {
 	s.mu.Lock()
 	conn := s.connection
@@ -270,6 +317,24 @@ func (s *Screen) MessageWaiting() bool {
 	return s.messageWaiting
 }
 
+// ErrorLine returns the most recent host terminal error line. It is cleared
+// by normal Write Display output and by a screen reset.
+func (s *Screen) ErrorLine() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	attribute := AttributeGreen
+	text := append([]rune(nil), s.errorLine...)
+	for i, value := range s.errorAttributes {
+		if value != 0 {
+			attribute = DisplayAttribute(value)
+		}
+		if attribute.IsNondisplay() {
+			text[i] = ' '
+		}
+	}
+	return string(text)
+}
+
 // InputFields returns a copy of the parsed input fields, safe to inspect while
 // Run or Connect is processing host records.
 func (s *Screen) InputFields() []Field {
@@ -296,6 +361,22 @@ func (s *Screen) Cursor() (row, col int) {
 	return s.cursor/s.col + 1, s.cursor%s.col + 1
 }
 
+// SetCursor positions the terminal cursor using one-based screen coordinates.
+func (s *Screen) SetCursor(row, col int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.setCursorLocked(row, col)
+}
+
+// setCursorLocked positions the terminal cursor using one-based screen coordinates.
+func (s *Screen) setCursorLocked(row, col int) error {
+	if row < 1 || row > s.row || col < 1 || col > s.col {
+		return fmt.Errorf("cursor position out of range: row %d, column %d", row, col)
+	}
+	s.cursor = (row-1)*s.col + col - 1
+	return nil
+}
+
 // WaitReady waits until the active session receives a host read invitation.
 // The invitation may be revoked by a subsequent Cancel Invite record.
 func (s *Screen) WaitReady(ctx context.Context) error {
@@ -305,10 +386,12 @@ func (s *Screen) WaitReady(ctx context.Context) error {
 	return s.waitReady(ctx, false)
 }
 
+// waitReady waits for the screen to become ready, optionally considering whether the initial display has been rendered.
 func (s *Screen) waitReady(ctx context.Context, initialScreen bool) error {
 	return s.waitReadyFor(ctx, initialScreen, nil)
 }
 
+// waitReadyFor waits for the screen to become ready, optionally considering whether the initial display has been rendered and the expected connection.
 func (s *Screen) waitReadyFor(ctx context.Context, initialScreen bool, expected *Connection) error {
 	for {
 		s.mu.RLock()
@@ -440,6 +523,8 @@ func (s *Screen) ReadRange(row, col, length int) string {
 	}
 	return string(s.visibleBuffer()[start:end])
 }
+
+// send transmits the AID key for the current host read invitation, ensuring the screen is locked.
 func (s *Screen) send(aidKey byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -447,19 +532,20 @@ func (s *Screen) send(aidKey byte) error {
 	return s.sendLocked(aidKey)
 }
 
+// sendAt positions the cursor and transmits the AID key for the current host read invitation, ensuring the screen is locked.
 func (s *Screen) sendAt(row, col int, aidKey byte) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	if row < 1 || row > s.row || col < 1 || col > s.col {
-		return fmt.Errorf("cursor position out of range: row %d, column %d", row, col)
+	if err := s.setCursorLocked(row, col); err != nil {
+		return err
 	}
-	s.cursor = (row-1)*s.col + col - 1
 	return s.sendLocked(aidKey)
 }
 
 // Send sends an AID and waits for the next host read invitation.
 // The context bounds the wait, not the send; cancellation does not undo a send.
+// It requires that the screen be locked and the host have issued a read invitation.
 func (s *Screen) Send(ctx context.Context, aidKey byte) error {
 	if ctx == nil {
 		return errors.New("5250 readiness context is nil")
@@ -771,6 +857,8 @@ func (s *Screen) parse5250Locked(data []byte) error {
 		readCommand:      readCommand,
 		keyboardUnlocked: s.keyboardUnlocked,
 		messageWaiting:   s.messageWaiting,
+		errorLine:        append([]rune(nil), s.errorLine...),
+		errorAttributes:  append([]byte(nil), s.errorAttributes...),
 	}
 
 	// Parse the display payload and update the next screen state accordingly.
@@ -811,6 +899,8 @@ func (s *Screen) parse5250Locked(data []byte) error {
 	s.readCommand = next.readCommand
 	s.keyboardUnlocked = next.keyboardUnlocked
 	s.messageWaiting = next.messageWaiting
+	s.errorLine = next.errorLine
+	s.errorAttributes = next.errorAttributes
 	s.queryPending = next.queryPending
 	s.signalStateLocked()
 	return nil
@@ -1046,6 +1136,7 @@ func (s *Screen) applyScreenStateLocked(state screenState) {
 	s.readCommand = state.ReadCommand
 	s.keyboardUnlocked = state.KeyboardUnlocked
 	s.inputFields = cloneFields(state.InputFields)
+	s.clearErrorLine()
 }
 
 // resetState clears the current screen state, preparing it for a fresh session.
@@ -1059,9 +1150,16 @@ func (s *Screen) resetState() {
 	s.invited = false
 	s.readCommand = 0
 	s.keyboardUnlocked = false
+	s.clearErrorLine()
 	s.queryPending = false
 	s.pendingReadScreen = nil
 	s.resetBuffer()
+}
+
+// clearErrorLine clears the current error line and its attributes from the screen.
+func (s *Screen) clearErrorLine() {
+	s.errorLine = nil
+	s.errorAttributes = nil
 }
 
 // signalStateLocked notifies any listeners that the screen state has changed. It must be called with the screen lock held.

@@ -23,6 +23,7 @@ type displayParser struct {
 	displayWritten bool
 }
 
+// take extracts the next n bytes from the display data, advancing the offset, or returns an error if insufficient data remains.
 func (p *displayParser) take(n int) ([]byte, error) {
 	if n > len(p.data)-p.offset {
 		return nil, fmt.Errorf("truncated 5250 command at payload offset %d: %w", p.offset, io.ErrUnexpectedEOF)
@@ -32,10 +33,12 @@ func (p *displayParser) take(n int) ([]byte, error) {
 	return data, nil
 }
 
+// unsupported returns an error indicating that a particular 5250 operation is not supported.
 func (p *displayParser) unsupported(kind string, value byte) error {
 	return fmt.Errorf("%w: %s 0x%02x at payload offset %d", ErrUnsupported5250Operation, kind, value, p.offset-1)
 }
 
+// parse interprets the 5250 display data stream, updating the screen state according to the commands encountered.
 func (p *displayParser) parse() error {
 	for p.offset < len(p.data) {
 		command, err := p.take(2)
@@ -66,6 +69,7 @@ func (p *displayParser) parse() error {
 		case CmdWriteDisplay:
 			p.screen.readPending = false
 			p.screen.readCommand = 0
+			p.screen.clearErrorLine()
 			if err := p.controls(); err != nil {
 				return err
 			}
@@ -74,6 +78,10 @@ func (p *displayParser) parse() error {
 			}
 			p.screen.displayed = true
 			p.displayWritten = true
+		case CmdWriteError:
+			if err := p.writeErrorLine(); err != nil {
+				return err
+			}
 		case CmdReadMDT, CmdReadMDTAlternate, CmdReadInput:
 			if err := p.controls(); err != nil {
 				return err
@@ -199,9 +207,20 @@ func (p *displayParser) address(row, col byte) (int, error) {
 
 // put writes a single byte to the current screen address, interpreting it as either a display character or an attribute.
 func (p *displayParser) put(b byte) error {
+	text, attribute, err := decodeDisplayByte(b)
+	if err != nil {
+		return fmt.Errorf("display byte at payload offset %d: %w", p.offset-1, err)
+	}
 	s := p.screen
-	text := rune(' ')
-	attribute := byte(0)
+	s.buffer[s.address] = text
+	s.attributes[s.address] = attribute
+	s.address = (s.address + 1) % len(s.buffer)
+	return nil
+}
+
+// decodeDisplayByte interprets a single byte from the 5250 display data, returning the corresponding text character and attribute.
+func decodeDisplayByte(b byte) (text rune, attribute byte, err error) {
+	text = rune(' ')
 	switch {
 	case b == 0:
 	case b&0xe0 == 0x20:
@@ -209,14 +228,34 @@ func (p *displayParser) put(b byte) error {
 	case b >= 0x40:
 		text = charmap.CodePage037.DecodeByte(b)
 		if unicode.IsControl(text) {
-			return p.unsupported("display character", b)
+			return 0, 0, fmt.Errorf("%w: display character 0x%02x",
+				ErrUnsupported5250Operation, b)
 		}
 	default:
-		return p.unsupported("display order", b)
+		return 0, 0, fmt.Errorf("%w: display byte 0x%02x", ErrUnsupported5250Operation, b)
 	}
-	s.buffer[s.address] = text
-	s.attributes[s.address] = attribute
-	s.address = (s.address + 1) % len(s.buffer)
+	return text, attribute, nil
+}
+
+// writeErrorLine reads a line of display data from the payload and stores it as the error line on the screen.
+func (p *displayParser) writeErrorLine() error {
+	data, err := p.take(p.screen.col)
+	if err != nil {
+		return err
+	}
+	line := make([]rune, len(data))
+	attributes := make([]byte, len(data))
+	for i, b := range data {
+		text, attribute, err := decodeDisplayByte(b)
+		if err != nil {
+			return fmt.Errorf("5250 write error at payload offset %d: %w",
+				p.offset-len(data)+i, err)
+		}
+		line[i] = text
+		attributes[i] = attribute
+	}
+	p.screen.errorLine = line
+	p.screen.errorAttributes = attributes
 	return nil
 }
 
@@ -301,6 +340,7 @@ func (p *displayParser) writeDisplay() error {
 	return nil
 }
 
+// writeDisplayField parses and processes a 5250 write display field order, updating the screen buffer and attributes accordingly.
 func (p *displayParser) writeDisplayField() error {
 	lengthBytes, err := p.take(2)
 	if err != nil {

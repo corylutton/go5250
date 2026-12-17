@@ -9,11 +9,109 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/corylutton/go5250"
 )
+
+func TestHandleSendCommandRejectsCursorMnemonics(t *testing.T) {
+	tests := []struct {
+		name       string
+		startRow   int
+		startCol   int
+		args       []string
+		wantRow    int
+		wantCol    int
+		wantOutput string
+	}{
+		{"unknown mnemonic", 1, 1, []string{"0", "0", "@B"}, 1, 1, "ERROR: unknown AID\n"},
+		{"partial position", 1, 1, []string{"0", "4", "@Z"}, 1, 1,
+			"ERROR: row and col must both be zero or both be positive\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			screen := go5250.NewScreen()
+			if err := screen.SetCursor(tt.startRow, tt.startCol); err != nil {
+				t.Fatal(err)
+			}
+			client, server := net.Pipe()
+			t.Cleanup(func() {
+				_ = client.Close()
+				_ = server.Close()
+			})
+			if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+
+			done := make(chan struct{})
+			go func() {
+				handleSendCommand(server, screen, tt.args)
+				close(done)
+			}()
+			output, err := bufio.NewReader(client).ReadString('\n')
+			if err != nil {
+				t.Fatal(err)
+			}
+			if output != tt.wantOutput {
+				t.Fatalf("response = %q, want %q", output, tt.wantOutput)
+			}
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("rejected cursor mnemonic waited for a host AID response")
+			}
+			row, col := screen.Cursor()
+			if row != tt.wantRow || col != tt.wantCol {
+				t.Fatalf("cursor = %d,%d, want %d,%d",
+					row, col, tt.wantRow, tt.wantCol)
+			}
+		})
+	}
+}
+
+func TestHandleSendCommandAcceptsMnemonicOnly(t *testing.T) {
+	oldDelay := *argDelay
+	*argDelay = 0
+	t.Cleanup(func() { *argDelay = oldDelay })
+
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	go handleSendCommand(server, go5250.NewScreen(), []string{"0", "0", "@E"})
+	output, err := bufio.NewReader(client).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output, go5250.ErrScreenNotRunning.Error()) {
+		t.Fatalf("response = %q, want screen-not-running error", output)
+	}
+}
+
+func TestHandleSendCommandRejectsWrongArgumentCount(t *testing.T) {
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = server.Close()
+	})
+	if err := client.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	go handleSendCommand(server, go5250.NewScreen(), []string{"1", "@E"})
+	output, err := bufio.NewReader(client).ReadString('\n')
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(output, "ERROR: wrong arguments") {
+		t.Fatalf("response = %q, want wrong-arguments error", output)
+	}
+}
 
 func TestClientIdleTimeoutResetsAfterCommands(t *testing.T) {
 	oldIdleTimeout := *argIdleTimeout

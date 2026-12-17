@@ -1046,6 +1046,7 @@ func TestParseDisplayFailureIsAtomic(t *testing.T) {
 	}{
 		{"missing command", []byte{CmdESC}, io.ErrUnexpectedEOF},
 		{"missing controls", []byte{CmdESC, CmdWriteDisplay, 0}, io.ErrUnexpectedEOF},
+		{"truncated write error", []byte{CmdESC, CmdWriteError, 0x40}, io.ErrUnexpectedEOF},
 		{"truncated address", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCSetBufferAddress, 1}, io.ErrUnexpectedEOF},
 		{"zero address", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCSetBufferAddress, 0, 1}, nil},
 		{"oversized address", []byte{CmdESC, CmdWriteDisplay, 0, 0, OCSetBufferAddress, 25, 1}, nil},
@@ -1089,6 +1090,123 @@ func TestParseDisplayFailureIsAtomic(t *testing.T) {
 				t.Fatal("failed record changed the screen")
 			}
 		})
+	}
+}
+
+func TestParseWriteErrorAndContinueRead(t *testing.T) {
+	screen := NewScreen()
+	initial := []byte{
+		CmdESC, CmdClearUnitAlternate, 0,
+		CmdESC, CmdWriteDisplay, 0, 0x28,
+		OCInsertCursor, 3, 13,
+		OCSetBufferAddress, 2, 2,
+	}
+	initial = append(initial, displayText(t, "CURRENT")...)
+	initial = append(initial,
+		OCSetBufferAddress, 3, 2,
+		OCStartField, 0x40, 0x20, 0x24, 0, 4,
+	)
+	initial = append(initial, displayText(t, "BASE")...)
+	initial = append(initial, CmdESC, CmdReadMDT, 0, 0)
+	if err := screen.Parse5250(screenRecord(t, OPPutGet, initial)); err != nil {
+		t.Fatal(err)
+	}
+
+	message := "Roll up or down past the first or last record in file."
+	errorLine := make([]byte, screen.col)
+	errorLine[0] = 0x22
+	copy(errorLine[1:], mustEncodeEBCDIC(t, message))
+	for i := 1 + len(message); i < len(errorLine); i++ {
+		errorLine[i] = 0x40
+	}
+	errorLine[len(errorLine)-1] = 0x20
+	payload := append([]byte{CmdESC, CmdWriteError}, errorLine...)
+	payload = append(payload, CmdESC, CmdReadMDT, 0, 0)
+	if err := screen.Parse5250(screenRecord(t, OPPutGet, payload)); err != nil {
+		t.Fatal(err)
+	}
+	if got := screen.ErrorLine(); !strings.Contains(got, message) {
+		t.Fatalf("ErrorLine() = %q, want message %q", got, message)
+	}
+	if got := screen.ReadRange(2, 2, 7); got != "CURRENT" {
+		t.Fatalf("screen text = %q, want CURRENT", got)
+	}
+	if got := len(screen.InputFields()); got != 1 {
+		t.Fatalf("input fields = %d, want 1", got)
+	}
+	if row, col := screen.Cursor(); row != 3 || col != 13 {
+		t.Fatalf("cursor = %d,%d, want 3,13", row, col)
+	}
+	if !screen.invited || !screen.readPending || screen.readCommand != CmdReadMDT {
+		t.Fatal("write-error record did not establish a read invitation")
+	}
+
+	next := []byte{CmdESC, CmdWriteDisplay, 0, 0x28,
+		OCSetBufferAddress, 1, 1}
+	next = append(next, displayText(t, "NEXT")...)
+	next = append(next, CmdESC, CmdReadMDT, 0, 0)
+	if err := screen.Parse5250(screenRecord(t, OPPutGet, next)); err != nil {
+		t.Fatal(err)
+	}
+	if got := screen.ErrorLine(); got != "" {
+		t.Fatalf("normal display retained error line %q", got)
+	}
+}
+
+func TestParseWriteErrorUsesActiveScreenWidth(t *testing.T) {
+	screen := NewScreen()
+	line := append(make([]byte, 0, screen.col), 0x22)
+	line = append(line, mustEncodeEBCDIC(t, "WIDE")...)
+	line = append(line, bytes.Repeat([]byte{0x40}, screen.col-len(line))...)
+	payload := append([]byte{CmdESC, CmdWriteError}, line...)
+	payload = append(payload, CmdESC, CmdReadMDT, 0, 0)
+	if err := screen.Parse5250(screenRecord(t, OPPutGet, payload)); err != nil {
+		t.Fatal(err)
+	}
+	if got := screen.ErrorLine(); len(got) != 132 || !strings.HasPrefix(got, " WIDE") {
+		t.Fatalf("27x132 ErrorLine() = len %d %q", len(got), got)
+	}
+
+	line = make([]byte, 80)
+	line[0] = 0x22
+	copy(line[1:], mustEncodeEBCDIC(t, "NARROW"))
+	for i := 7; i < len(line); i++ {
+		line[i] = 0x40
+	}
+	payload = append([]byte{CmdESC, CmdClearUnit, CmdESC, CmdWriteError}, line...)
+	payload = append(payload, CmdESC, CmdReadMDT, 0, 0)
+	if err := screen.Parse5250(screenRecord(t, OPPutGet, payload)); err != nil {
+		t.Fatal(err)
+	}
+	if got := screen.ErrorLine(); len(got) != 80 || !strings.HasPrefix(got, " NARROW") {
+		t.Fatalf("24x80 ErrorLine() = len %d %q", len(got), got)
+	}
+}
+
+func TestInvalidWriteErrorIsAtomic(t *testing.T) {
+	screen := NewScreen()
+	line := bytes.Repeat([]byte{0x40}, screen.col)
+	line[0] = 0x22
+	copy(line[1:], mustEncodeEBCDIC(t, "OLD"))
+	payload := append([]byte{CmdESC, CmdWriteError}, line...)
+	if err := screen.Parse5250(screenRecord(t, OPPutGet, payload)); err != nil {
+		t.Fatal(err)
+	}
+	beforeScreen := screen.Read()
+	beforeError := screen.ErrorLine()
+
+	line[10] = 0x05
+	payload = append([]byte{CmdESC, CmdWriteError}, line...)
+	payload = append(payload, CmdESC, CmdReadMDT, 0, 0)
+	err := screen.Parse5250(screenRecord(t, OPPutGet, payload))
+	if !errors.Is(err, ErrUnsupported5250Operation) {
+		t.Fatalf("Parse5250() = %v, want ErrUnsupported5250Operation", err)
+	}
+	if got := screen.Read(); got != beforeScreen {
+		t.Fatal("invalid write-error line changed the screen")
+	}
+	if got := screen.ErrorLine(); got != beforeError {
+		t.Fatalf("invalid write-error line changed ErrorLine(): %q", got)
 	}
 }
 
@@ -1212,8 +1330,9 @@ func TestAIDKeyCodesAndValidation(t *testing.T) {
 		want byte
 	}{
 		{AIDClear, 0xBD}, {AIDEnter, 0xF1}, {AIDHelp, 0xF3},
-		{AIDRollUp, 0xF4}, {AIDRollDown, 0xF5},
+		{AIDRollDown, 0xF4}, {AIDRollUp, 0xF5},
 		{AIDRollLeft, 0xD9}, {AIDRollRight, 0xDA}, {AIDPrint, 0xF6},
+		{AIDPageUp, 0xF4}, {AIDPageDown, 0xF5},
 		{AIDF1, 0x31}, {AIDF2, 0x32}, {AIDF3, 0x33}, {AIDF4, 0x34},
 		{AIDF5, 0x35}, {AIDF6, 0x36}, {AIDF7, 0x37}, {AIDF8, 0x38},
 		{AIDF9, 0x39}, {AIDF10, 0x3A}, {AIDF11, 0x3B}, {AIDF12, 0x3C},
@@ -1235,6 +1354,114 @@ func TestAIDKeyCodesAndValidation(t *testing.T) {
 	}
 	if err := NewScreen().Send(context.Background(), 0); err == nil || !strings.Contains(err.Error(), "unknown 5250 AID key") {
 		t.Errorf("Send with invalid AID = %v, want unknown AID error", err)
+	}
+}
+
+func TestAIDMnemonics(t *testing.T) {
+	tests := map[string]byte{
+		"@C": AIDClear, "@E": AIDEnter, "@H": AIDHelp, "@P": AIDPrint,
+		"@1": AIDF1, "@9": AIDF9, "@a": AIDF10, "@o": AIDF24,
+		"@u": AIDPageUp, "@v": AIDPageDown,
+		"@A@u": AIDRollUp, "@A@v": AIDRollDown,
+	}
+	for mnemonic, want := range tests {
+		got, ok := GetAID(mnemonic)
+		if !ok || got != want {
+			t.Errorf("GetAID(%q) = 0x%02x, %t; want 0x%02x, true",
+				mnemonic, got, ok, want)
+		}
+	}
+	for _, mnemonic := range []string{"@L", "@U", "@V", "@Z", "@B", "@A", "@u ", "@E@"} {
+		if aid, ok := GetAID(mnemonic); ok {
+			t.Errorf("GetAID(%q) = 0x%02x, true; want unknown", mnemonic, aid)
+		}
+	}
+}
+
+func TestPageMnemonicsSendExpectedAIDs(t *testing.T) {
+	for _, tt := range []struct {
+		mnemonic string
+		want     byte
+	}{
+		{"@u", 0xF4},
+		{"@v", 0xF5},
+		{"@A@u", 0xF5},
+		{"@A@v", 0xF4},
+	} {
+		t.Run(tt.mnemonic, func(t *testing.T) {
+			screen := NewScreen()
+			if err := screen.Parse5250(inputScreenRecord(t, OPPutGet, CmdReadMDT)); err != nil {
+				t.Fatal(err)
+			}
+			wire := newLiveFixtureConn()
+			conn := NewConnection(wire)
+			t.Cleanup(func() { _ = conn.Close() })
+			conn.local[TNBinary] = true
+			conn.remote[TNBinary] = true
+			conn.local[TNEOR] = true
+			conn.remote[TNEOR] = true
+			conn.local[TNTerminalType] = true
+			conn.terminalSent = true
+			screen.mu.Lock()
+			screen.connection = conn
+			screen.running = true
+			screen.mu.Unlock()
+
+			aid, ok := GetAID(tt.mnemonic)
+			if !ok {
+				t.Fatalf("GetAID(%q) did not resolve", tt.mnemonic)
+			}
+			if err := screen.send(aid); err != nil {
+				t.Fatal(err)
+			}
+			stream := append(append([]byte(nil), negotiationResponse...), wire.written()...)
+			outgoing := splitWireRecords(t, stream)
+			_, payload, err := DecodeGDS(outgoing[len(outgoing)-1])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(payload) < 3 || payload[2] != tt.want {
+				t.Fatalf("%s payload = %x, want AID 0x%02x", tt.mnemonic, payload, tt.want)
+			}
+		})
+	}
+}
+
+func TestPageAIDIncludesModifiedFieldData(t *testing.T) {
+	screen := NewScreen()
+	if err := screen.Parse5250(inputScreenRecord(t, OPPutGet, CmdReadMDT)); err != nil {
+		t.Fatal(err)
+	}
+	if err := screen.SetField(1, 2, "X"); err != nil {
+		t.Fatal(err)
+	}
+
+	wire := newLiveFixtureConn()
+	conn := NewConnection(wire)
+	t.Cleanup(func() { _ = conn.Close() })
+	conn.local[TNBinary] = true
+	conn.remote[TNBinary] = true
+	conn.local[TNEOR] = true
+	conn.remote[TNEOR] = true
+	conn.local[TNTerminalType] = true
+	conn.terminalSent = true
+	screen.mu.Lock()
+	screen.connection = conn
+	screen.running = true
+	screen.mu.Unlock()
+
+	if err := screen.sendAt(3, 13, AIDPageUp); err != nil {
+		t.Fatal(err)
+	}
+	stream := append(append([]byte(nil), negotiationResponse...), wire.written()...)
+	outgoing := splitWireRecords(t, stream)
+	_, payload, err := DecodeGDS(outgoing[len(outgoing)-1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []byte{3, 13, AIDPageUp, OCSetBufferAddress, 1, 2, 0xE7}
+	if !bytes.Equal(payload, want) {
+		t.Fatalf("Page Up payload = %x, want %x", payload, want)
 	}
 }
 
